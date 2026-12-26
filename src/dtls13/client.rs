@@ -449,7 +449,7 @@ impl State {
         } else {
             let kx_buf = client.engine.pop_buffer();
             kx_group
-                .start_exchange(kx_buf)
+                .start_exchange(kx_buf, client.engine.config().rng_seed())
                 .map_err(Error::CryptoError)?
         };
 

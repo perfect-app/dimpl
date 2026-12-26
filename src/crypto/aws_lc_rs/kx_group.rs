@@ -98,7 +98,14 @@ impl SupportedKxGroup for X25519Kx {
         NamedGroup::X25519
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    // The aws-lc-rs backend cannot be deterministically seeded cheaply:
+    // `EphemeralPrivateKey::generate` only takes the system random. The seed is
+    // therefore ignored; only the rust-crypto backend honors `rng_seed`.
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(EcdhKeyExchange::new(NamedGroup::X25519, buf)?))
     }
 }
@@ -112,7 +119,11 @@ impl SupportedKxGroup for P256 {
         NamedGroup::Secp256r1
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(EcdhKeyExchange::new(NamedGroup::Secp256r1, buf)?))
     }
 }
@@ -126,7 +137,11 @@ impl SupportedKxGroup for P384 {
         NamedGroup::Secp384r1
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(EcdhKeyExchange::new(NamedGroup::Secp384r1, buf)?))
     }
 }
@@ -147,7 +162,7 @@ mod tests {
     #[test]
     fn x25519_non_contributory_peer_key_returns_invalid_public_key() {
         let exchange = X25519Kx
-            .start_exchange(Buf::new())
+            .start_exchange(Buf::new(), None)
             .expect("start key exchange");
         let mut out = Buf::new();
 

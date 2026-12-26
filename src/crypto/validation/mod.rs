@@ -364,13 +364,13 @@ impl CryptoProvider {
         for kx in self.supported_kx_groups() {
             let group = kx.name();
 
-            let alice = kx.start_exchange(Buf::new()).map_err(|e| {
+            let alice = kx.start_exchange(Buf::new(), None).map_err(|e| {
                 provider_error(CryptoProviderValidationError::KeyExchangeStartFailed {
                     group,
                     source: e,
                 })
             })?;
-            let bob = kx.start_exchange(Buf::new()).map_err(|e| {
+            let bob = kx.start_exchange(Buf::new(), None).map_err(|e| {
                 provider_error(CryptoProviderValidationError::KeyExchangeStartFailed {
                     group,
                     source: e,

@@ -2,6 +2,8 @@
 
 use p256::{PublicKey as P256PublicKey, ecdh::EphemeralSecret, elliptic_curve::Generate};
 use p384::{PublicKey as P384PublicKey, ecdh::EphemeralSecret as P384EphemeralSecret};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 
 use super::super::{ActiveKeyExchange, SupportedKxGroup};
 use crate::CryptoError;
@@ -44,10 +46,15 @@ impl std::fmt::Debug for EcdhKeyExchange {
 }
 
 impl EcdhKeyExchange {
-    fn new(group: NamedGroup, mut buf: Buf) -> Result<Self, CryptoError> {
+    fn new(group: NamedGroup, mut buf: Buf, rng_seed: Option<u64>) -> Result<Self, CryptoError> {
         match group {
             NamedGroup::X25519 => {
-                let secret = x25519_dalek::EphemeralSecret::random();
+                let secret = match rng_seed {
+                    Some(seed) => x25519_dalek::EphemeralSecret::random_from_rng(
+                        &mut StdRng::seed_from_u64(seed),
+                    ),
+                    None => x25519_dalek::EphemeralSecret::random(),
+                };
                 let public_key_obj = x25519_dalek::PublicKey::from(&secret);
                 buf.clear();
                 buf.extend_from_slice(public_key_obj.as_bytes());
@@ -57,7 +64,12 @@ impl EcdhKeyExchange {
                 })
             }
             NamedGroup::Secp256r1 => {
-                let secret = EphemeralSecret::generate();
+                let secret = match rng_seed {
+                    Some(seed) => {
+                        EphemeralSecret::generate_from_rng(&mut StdRng::seed_from_u64(seed))
+                    }
+                    None => EphemeralSecret::generate(),
+                };
                 let public_key_obj = P256PublicKey::from(&secret);
                 let public_key_bytes = public_key_obj.to_sec1_bytes();
                 buf.clear();
@@ -68,7 +80,12 @@ impl EcdhKeyExchange {
                 })
             }
             NamedGroup::Secp384r1 => {
-                let secret = P384EphemeralSecret::generate();
+                let secret = match rng_seed {
+                    Some(seed) => {
+                        P384EphemeralSecret::generate_from_rng(&mut StdRng::seed_from_u64(seed))
+                    }
+                    None => P384EphemeralSecret::generate(),
+                };
                 let public_key_obj = P384PublicKey::from(&secret);
                 let public_key_bytes = public_key_obj.to_sec1_bytes();
                 buf.clear();
@@ -145,8 +162,16 @@ impl SupportedKxGroup for X25519Kx {
         NamedGroup::X25519
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
-        Ok(Box::new(EcdhKeyExchange::new(NamedGroup::X25519, buf)?))
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+        Ok(Box::new(EcdhKeyExchange::new(
+            NamedGroup::X25519,
+            buf,
+            rng_seed,
+        )?))
     }
 }
 
@@ -159,8 +184,16 @@ impl SupportedKxGroup for P256 {
         NamedGroup::Secp256r1
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
-        Ok(Box::new(EcdhKeyExchange::new(NamedGroup::Secp256r1, buf)?))
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+        Ok(Box::new(EcdhKeyExchange::new(
+            NamedGroup::Secp256r1,
+            buf,
+            rng_seed,
+        )?))
     }
 }
 
@@ -173,8 +206,16 @@ impl SupportedKxGroup for P384 {
         NamedGroup::Secp384r1
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
-        Ok(Box::new(EcdhKeyExchange::new(NamedGroup::Secp384r1, buf)?))
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+        Ok(Box::new(EcdhKeyExchange::new(
+            NamedGroup::Secp384r1,
+            buf,
+            rng_seed,
+        )?))
     }
 }
 
@@ -194,7 +235,7 @@ mod tests {
     #[test]
     fn x25519_non_contributory_peer_key_returns_invalid_public_key() {
         let exchange = X25519Kx
-            .start_exchange(Buf::new())
+            .start_exchange(Buf::new(), None)
             .expect("start key exchange");
         let mut out = Buf::new();
 

@@ -286,8 +286,16 @@ pub trait SupportedKxGroup: CryptoSafe {
     fn name(&self) -> NamedGroup;
 
     /// Start a new key exchange, generating ephemeral keypair.
-    /// The provided `buf` will be used to store the public key.
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError>;
+    ///
+    /// The provided `buf` will be used to store the public key. `rng_seed` is the
+    /// endpoint's [`Config::rng_seed`](crate::Config::rng_seed); backends that honor it
+    /// (rust-crypto) derive the ephemeral secret deterministically from it. `None` keeps
+    /// the system CSPRNG, so production behavior is unchanged.
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError>;
 }
 
 /// Signature verification against certificates.

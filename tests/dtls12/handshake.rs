@@ -945,3 +945,104 @@ fn dtls12_handshake_p384_certificate() {
     assert!(client_connected, "Client should connect with P-384 cert");
     assert!(server_connected, "Server should connect with P-384 cert");
 }
+
+#[test]
+#[cfg(feature = "rust-crypto")]
+fn dtls12_full_flight_is_deterministic_for_a_seed() {
+    //! Two handshakes with the same rng seed must emit byte-identical
+    //! datagrams on both sides (ClientHello through Finished), and a different
+    //! seed must not. The rust-crypto backend derives the ECDHE ephemeral key
+    //! from the seed; every other random draw (random fields, cookie, nonces)
+    //! already comes from the engine's SeededRng.
+
+    use crate::ossl_helper::{DtlsCertOptions, DtlsPKeyType, OsslDtlsCert};
+
+    // One certificate per role, shared across every handshake in this test, so
+    // certificate bytes cannot perturb the comparison.
+    let client_cert = OsslDtlsCert::new(DtlsCertOptions {
+        common_name: "WebRTC".into(),
+        pkey_type: DtlsPKeyType::EcDsaP256,
+    });
+    let server_cert = OsslDtlsCert::new(DtlsCertOptions::default());
+
+    // A fixed start instant keeps the gmt_unix_time in the DTLS 1.2 random
+    // fields identical across runs; the handshake advances it deterministically.
+    let now = Instant::now();
+
+    fn seeded_flight(
+        seed: u64,
+        now: Instant,
+        client_cert: &OsslDtlsCert,
+        server_cert: &OsslDtlsCert,
+    ) -> Vec<Vec<u8>> {
+        let config = Arc::new(
+            Config::builder()
+                .dangerously_set_rng_seed(seed)
+                .build()
+                .expect("build config"),
+        );
+
+        let mut client = Dtls::new_12(
+            Arc::clone(&config),
+            dimpl::DtlsCertificate {
+                certificate: client_cert.x509.to_der().expect("client cert der"),
+                private_key: client_cert
+                    .pkey
+                    .private_key_to_der()
+                    .expect("client key der"),
+            },
+            now,
+        );
+        client.set_active(true);
+
+        let mut server = Dtls::new_12(
+            config,
+            dimpl::DtlsCertificate {
+                certificate: server_cert.x509.to_der().expect("server cert der"),
+                private_key: server_cert
+                    .pkey
+                    .private_key_to_der()
+                    .expect("server key der"),
+            },
+            now,
+        );
+
+        let mut flight = Vec::new();
+        let mut now = now;
+        let mut client_connected = false;
+        let mut server_connected = false;
+
+        for _ in 0..60 {
+            client.handle_timeout(now).expect("client timeout");
+            server.handle_timeout(now).expect("server timeout");
+
+            let client_out = drain_outputs(&mut client);
+            let server_out = drain_outputs(&mut server);
+
+            client_connected |= client_out.connected;
+            server_connected |= server_out.connected;
+
+            flight.extend(client_out.packets.iter().cloned());
+            flight.extend(server_out.packets.iter().cloned());
+
+            deliver_packets(&client_out.packets, &mut server);
+            deliver_packets(&server_out.packets, &mut client);
+
+            if client_connected && server_connected {
+                return flight;
+            }
+
+            now += Duration::from_millis(50);
+        }
+
+        panic!("handshake did not complete within iteration limit");
+    }
+
+    let same_a = seeded_flight(42, now, &client_cert, &server_cert);
+    let same_b = seeded_flight(42, now, &client_cert, &server_cert);
+    let diff = seeded_flight(43, now, &client_cert, &server_cert);
+
+    assert!(!same_a.is_empty(), "handshake must emit datagrams");
+    assert_eq!(same_a, same_b, "same seed must reproduce the flight");
+    assert_ne!(same_a, diff, "different seeds must differ");
+}
