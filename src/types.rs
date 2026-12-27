@@ -46,9 +46,16 @@ impl Random {
 
     /// Timestamp in first 4 bytes (DTLS 1.2 style).
     pub fn new_with_time(now: Instant, rng: &mut SeededRng) -> Self {
-        let gmt_duration = now.to_unix_duration();
-        // This is valid until year 2106, at which point I will be beyond caring.
-        let gmt_unix_time = gmt_duration.as_secs() as u32;
+        // A seeded RNG draws the gmt_unix_time too, so the whole 32-byte random
+        // reproduces from the seed instead of the ambient clock. Production
+        // (unseeded) keeps the RFC 3550 wall-clock value.
+        let gmt_unix_time = if rng.is_seeded() {
+            rng.random()
+        } else {
+            let gmt_duration = now.to_unix_duration();
+            // This is valid until year 2106, at which point I will be beyond caring.
+            gmt_duration.as_secs() as u32
+        };
 
         let random_bytes: [u8; 28] = rng.random();
 
