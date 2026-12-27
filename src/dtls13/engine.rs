@@ -47,7 +47,7 @@ pub struct Engine {
     certificate: DtlsCertificate,
 
     /// Seedable random number generator for deterministic testing
-    rng: SeededRng,
+    pub(crate) rng: SeededRng,
 
     /// Pool of buffers
     buffers_free: BufferPool,

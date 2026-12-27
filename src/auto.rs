@@ -99,7 +99,7 @@ impl HybridClientHello {
         ))?;
         let kx_buf = Buf::new();
         let key_exchange = group
-            .start_exchange(kx_buf, config.rng_seed())
+            .start_exchange(kx_buf, rng.ephemeral_seed())
             .map_err(Error::CryptoError)?;
 
         // cipher_suites: 1.3 suites first, then non-PSK DTLS 1.2 suites.

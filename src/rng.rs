@@ -30,6 +30,15 @@ impl SeededRng {
         self.inner.is_some()
     }
 
+    /// A fresh key-exchange seed drawn from this generator.
+    ///
+    /// When seeded, returns `Some` of a deterministic draw so each handshake gets
+    /// a distinct ephemeral key; when unseeded, returns `None` so the backend
+    /// falls back to the system CSPRNG (production unchanged).
+    pub fn ephemeral_seed(&mut self) -> Option<u64> {
+        self.inner.as_mut().map(|rng| rng.random())
+    }
+
     /// Generate a random value of type T.
     pub fn random<T>(&mut self) -> T
     where
@@ -101,5 +110,22 @@ mod tests {
             value1, value2,
             "Different seeds should produce different values"
         );
+    }
+
+    #[test]
+    fn ephemeral_seed_advances_and_reproduces() {
+        let mut rng = SeededRng::new(Some(7));
+        let first = rng.ephemeral_seed();
+        let second = rng.ephemeral_seed();
+        assert_ne!(first, second, "each draw must advance the generator");
+
+        // A fresh generator with the same seed reproduces the same sequence.
+        let mut other = SeededRng::new(Some(7));
+        assert_eq!(other.ephemeral_seed(), first);
+        assert_eq!(other.ephemeral_seed(), second);
+
+        // An unseeded generator hands the key exchange back to the CSPRNG.
+        let mut unseeded = SeededRng::new(None);
+        assert_eq!(unseeded.ephemeral_seed(), None);
     }
 }

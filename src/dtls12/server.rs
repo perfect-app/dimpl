@@ -1260,9 +1260,10 @@ fn handshake_create_server_key_exchange(
         KeyExchangeAlgorithm::EECDH => {
             let (curve_type, named_group) = (CurveType::NamedCurve, named_group);
             let kx_buf = engine.pop_buffer();
+            let rng_seed = engine.rng.ephemeral_seed();
             let pubkey = engine
                 .crypto_context_mut()
-                .init_ecdh_server(named_group, kx_buf)
+                .init_ecdh_server(named_group, kx_buf, rng_seed)
                 .map_err(Error::CryptoError)?;
 
             trace!(

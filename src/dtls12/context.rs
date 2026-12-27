@@ -178,6 +178,7 @@ impl CryptoContext {
         &mut self,
         named_group: NamedGroup,
         kx_buf: Buf,
+        rng_seed: Option<u64>,
     ) -> Result<&[u8], CryptoError> {
         // Find the matching key exchange group from the provider
         let kx_group = self
@@ -186,7 +187,7 @@ impl CryptoContext {
             .find(|g| g.name() == named_group)
             .ok_or(CryptoError::UnsupportedEcdheNamedGroup(named_group))?;
 
-        self.key_exchange = Some(kx_group.start_exchange(kx_buf, self.config.rng_seed())?);
+        self.key_exchange = Some(kx_group.start_exchange(kx_buf, rng_seed)?);
         self.maybe_init_key_exchange()
     }
 
@@ -197,6 +198,7 @@ impl CryptoContext {
         server_public: &[u8],
         kx_buf: Buf,
         shared_secret: Buf,
+        rng_seed: Option<u64>,
     ) -> Result<(), CryptoError> {
         // Find the matching key exchange group from the provider
         let kx_group = self
@@ -206,7 +208,7 @@ impl CryptoContext {
             .ok_or(CryptoError::UnsupportedEcdheNamedGroup(group))?;
 
         // Create a new ECDH key exchange
-        self.key_exchange = Some(kx_group.start_exchange(kx_buf, self.config.rng_seed())?);
+        self.key_exchange = Some(kx_group.start_exchange(kx_buf, rng_seed)?);
 
         // Generate our keypair
         let _our_public = self.maybe_init_key_exchange()?;

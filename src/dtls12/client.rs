@@ -736,10 +736,11 @@ impl State {
         // We already have the curve and public key extracted
         let kx_buf = client.engine.pop_buffer();
         let shared_secret = client.engine.pop_buffer();
+        let rng_seed = client.engine.rng.ephemeral_seed();
         client
             .engine
             .crypto_context_mut()
-            .process_ecdh_params(named_group, public_key_vec, kx_buf, shared_secret)
+            .process_ecdh_params(named_group, public_key_vec, kx_buf, shared_secret, rng_seed)
             .map_err(Error::CryptoError)?;
 
         Ok(Self::AwaitCertificateRequest)

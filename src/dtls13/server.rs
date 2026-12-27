@@ -694,7 +694,7 @@ impl State {
 
         let kx_buf = server.engine.pop_buffer();
         let key_exchange = kx_group
-            .start_exchange(kx_buf, server.engine.config().rng_seed())
+            .start_exchange(kx_buf, server.engine.rng.ephemeral_seed())
             .map_err(Error::CryptoError)?;
 
         // Store server's public key in extension_data
