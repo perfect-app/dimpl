@@ -4,11 +4,62 @@
 //! based on the documented support in lib.rs.
 
 use arrayvec::ArrayVec;
+use std::sync::Mutex;
 
 use super::{Aad, CryptoProvider, Nonce, SupportedDtls12CipherSuite, SupportedKxGroup};
 use crate::buffer::{Buf, TmpBuf};
 use crate::types::{Dtls13CipherSuite, HashAlgorithm, NamedGroup, SignatureAlgorithm};
 use crate::{ConfigError, CryptoProviderValidationError, Error};
+
+/// Providers that have passed [`CryptoProvider::validate`], by identity. A
+/// provider is a set of `&'static` components; the same identity validates once
+/// and every later build reuses the result, while a provider that fails never
+/// enters this list and so fails on every build.
+static VALIDATED_PROVIDERS: Mutex<Vec<CryptoProvider>> = Mutex::new(Vec::new());
+
+/// Identity of a provider: the addresses of its static components. Two
+/// providers are the same identity when every field points at the same static,
+/// so distinct statics (or distinct slice lengths) count as distinct providers.
+fn same_provider(a: &CryptoProvider, b: &CryptoProvider) -> bool {
+    fn data<T: ?Sized>(r: &T) -> usize {
+        (r as *const T).cast::<()>() as usize
+    }
+    data(a.kx_groups) == data(b.kx_groups)
+        && a.kx_groups.len() == b.kx_groups.len()
+        && data(a.signature_verification) == data(b.signature_verification)
+        && data(a.key_provider) == data(b.key_provider)
+        && data(a.secure_random) == data(b.secure_random)
+        && data(a.hash_provider) == data(b.hash_provider)
+        && data(a.hmac_provider) == data(b.hmac_provider)
+        && data(a.cipher_suites) == data(b.cipher_suites)
+        && a.cipher_suites.len() == b.cipher_suites.len()
+        && data(a.dtls13_cipher_suites) == data(b.dtls13_cipher_suites)
+        && a.dtls13_cipher_suites.len() == b.dtls13_cipher_suites.len()
+}
+
+#[cfg(test)]
+static VALIDATION_RUN_COUNTS: Mutex<Vec<(CryptoProvider, usize)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn count_run(provider: &CryptoProvider) {
+    let mut counts = VALIDATION_RUN_COUNTS.lock().unwrap();
+    if let Some((_, count)) = counts.iter_mut().find(|(p, _)| same_provider(p, provider)) {
+        *count += 1;
+    } else {
+        counts.push((provider.clone(), 1));
+    }
+}
+
+#[cfg(test)]
+fn runs_for(provider: &CryptoProvider) -> usize {
+    VALIDATION_RUN_COUNTS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, _)| same_provider(p, provider))
+        .map(|(_, count)| *count)
+        .unwrap_or(0)
+}
 
 fn provider_error(error: CryptoProviderValidationError) -> Error {
     Error::ConfigError(ConfigError::CryptoProvider(error))
@@ -71,8 +122,24 @@ impl CryptoProvider {
     /// - Hash providers support required algorithms
     /// - HMAC provider supports required operations
     ///
+    /// The result is memoized per provider identity: each identity runs its
+    /// self-tests once per process, and later validations of the same identity
+    /// return immediately. An identity that fails is never memoized, so it keeps
+    /// failing on every build.
+    ///
     /// Returns `Error::ConfigError` if validation fails.
     pub fn validate(&self) -> Result<(), Error> {
+        if VALIDATED_PROVIDERS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|provider| same_provider(provider, self))
+        {
+            return Ok(());
+        }
+        #[cfg(test)]
+        count_run(self);
+
         self.validate_cipher_suites()?;
         self.validate_kx_groups()?;
         let validated_hashes = self.validate_hash_providers()?;
@@ -83,6 +150,7 @@ impl CryptoProvider {
         self.validate_dtls13_aead()?;
         self.validate_dtls13_encrypt_sn()?;
         self.validate_kx_exchange()?;
+        VALIDATED_PROVIDERS.lock().unwrap().push(self.clone());
         Ok(())
     }
 
@@ -757,5 +825,56 @@ mod tests_rust_crypto {
         assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256));
         assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384));
         assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_CHACHA20_POLY1305_SHA256));
+    }
+
+    /// A `SecureRandom` that only fills zeros, marking this provider as a
+    /// distinct identity from the real default so the cache tests do not
+    /// observe any other test's provider.
+    #[derive(Debug)]
+    struct ZeroFill;
+
+    impl crate::crypto::SecureRandom for ZeroFill {
+        fn fill(&self, buf: &mut [u8]) -> Result<(), crate::CryptoError> {
+            buf.fill(0);
+            Ok(())
+        }
+    }
+
+    fn distinct_provider() -> CryptoProvider {
+        static ZERO: ZeroFill = ZeroFill;
+        let mut provider = rust_crypto::default_provider();
+        provider.secure_random = &ZERO;
+        provider
+    }
+
+    fn broken_provider() -> CryptoProvider {
+        let mut provider = rust_crypto::default_provider();
+        provider.cipher_suites = &[];
+        provider.dtls13_cipher_suites = &[];
+        provider
+    }
+
+    #[test]
+    fn validation_runs_once_across_many_builds() {
+        let provider = distinct_provider();
+        for _ in 0..8 {
+            crate::Config::builder()
+                .with_crypto_provider(provider.clone())
+                .build()
+                .unwrap();
+        }
+        assert_eq!(super::runs_for(&provider), 1);
+    }
+
+    #[test]
+    fn failing_provider_fails_every_build() {
+        let provider = broken_provider();
+        for _ in 0..3 {
+            assert!(crate::Config::builder()
+                .with_crypto_provider(provider.clone())
+                .build()
+                .is_err());
+        }
+        assert_eq!(super::runs_for(&provider), 3);
     }
 }
