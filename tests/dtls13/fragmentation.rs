@@ -3,12 +3,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::{Config, Dtls};
+use dimpl::{Config, Dtls, DtlsCertificate, NamedGroup};
 
 use crate::common::*;
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_handshake_with_small_mtu() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -73,7 +72,51 @@ fn dtls13_handshake_with_small_mtu() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
+fn dtls13_minimum_mtu_hybrid_retry_with_configured_queue_capacity() {
+    check_minimum_mtu_hybrid_retry(Dtls::new_13);
+}
+
+fn check_minimum_mtu_hybrid_retry(new_server: fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls) {
+    use dimpl::certificate::generate_self_signed_certificate;
+
+    let client_config = Config::builder()
+        .mtu(64)
+        .max_queue_tx(64)
+        .build()
+        .expect("client config");
+    let cert = || generate_self_signed_certificate().expect("certificate");
+    let now = Instant::now();
+    let mut client = Dtls::new_13(Arc::new(client_config), cert(), now);
+    client.set_active(true);
+    let server_config = Config::builder()
+        .max_queue_rx(64)
+        .build()
+        .expect("server config");
+    let mut server = new_server(Arc::new(server_config), cert(), now);
+    server.handle_timeout(now).expect("start server");
+    drain_outputs(&mut server);
+    client.handle_timeout(now).expect("send first ClientHello");
+    let hello = drain_outputs(&mut client).packets;
+    let deliver_flight = |packets: Vec<Vec<u8>>, to: &mut Dtls| {
+        assert!(!packets.is_empty());
+        let mut reply = Vec::new();
+        for packet in packets {
+            to.handle_packet(&packet).expect("handshake fragment");
+            reply.extend(drain_outputs(to).packets);
+        }
+        reply
+    };
+    let retry = deliver_flight(hello, &mut server);
+    let second_hello = deliver_flight(retry, &mut client);
+    assert!(!deliver_flight(second_hello, &mut server).is_empty());
+}
+
+#[test]
+fn auto_server_accepts_minimum_mtu_hybrid_cookie_retry() {
+    check_minimum_mtu_hybrid_retry(Dtls::new_auto);
+}
+
+#[test]
 fn dtls13_large_application_data_fragmented() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -144,7 +187,6 @@ fn dtls13_large_application_data_fragmented() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_fragmentation_during_hrr() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -235,7 +277,6 @@ fn dtls13_fragmentation_during_hrr() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_fragmented_handshake_with_packet_loss() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -249,6 +290,7 @@ fn dtls13_fragmented_handshake_with_packet_loss() {
     let config = Arc::new(
         Config::builder()
             .mtu(200)
+            .kx_groups(&[NamedGroup::X25519])
             .flight_retries(8)
             .handshake_timeout(Duration::from_secs(120))
             .build()
@@ -364,7 +406,6 @@ fn dtls13_fragmented_handshake_with_packet_loss() {
 /// This test captures a fragmented ClientHello, modifies the second fragment
 /// to create a 10-byte overlap, and verifies the server completes the handshake.
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_overlapping_fragments_reassembled_successfully() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -373,8 +414,7 @@ fn dtls13_overlapping_fragments_reassembled_successfully() {
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
 
-    // Small MTU forces ClientHello into multiple fragments while keeping
-    // the server's response flight within the flight_saved_records capacity.
+    // Small MTU forces ClientHello into multiple fragments.
     let config = dtls13_config_with_mtu(150);
 
     let mut now = Instant::now();
@@ -512,4 +552,70 @@ fn dtls13_overlapping_fragments_reassembled_successfully() {
         server_connected,
         "Server should reassemble overlapping fragments and complete the handshake"
     );
+}
+
+#[test]
+fn dtls13_handshake_flight_over_12_records() {
+    use dimpl::certificate::generate_self_signed_certificate;
+
+    let _ = env_logger::try_init();
+
+    let client_cert = generate_self_signed_certificate().expect("gen client cert");
+    let server_cert = generate_self_signed_certificate().expect("gen server cert");
+
+    // At MTU 96 the server's flight needs more than 12 records. Larger queues so
+    // the flight fits; with the defaults this returns TransmitQueueFull instead.
+    let config = Arc::new(
+        Config::builder()
+            .mtu(96)
+            .max_queue_tx(64)
+            .max_queue_rx(64)
+            .build()
+            .expect("Failed to build DTLS 1.3 config"),
+    );
+
+    let mut now = Instant::now();
+
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    client.set_active(true);
+
+    let mut server = Dtls::new_13(config, server_cert, now);
+    server.set_active(false);
+
+    let mut client_connected = false;
+    let mut server_connected = false;
+
+    let mut to_client = Vec::new();
+    for _ in 0..200 {
+        let client_out = advance_fragmented_handshake(&mut client, now, to_client);
+        client_connected |= client_out.connected;
+        let server_out = advance_fragmented_handshake(&mut server, now, client_out.packets);
+        server_connected |= server_out.connected;
+        to_client = server_out.packets;
+
+        if client_connected && server_connected {
+            break;
+        }
+
+        now += Duration::from_millis(10);
+    }
+
+    assert!(client_connected, "Client should connect with MTU 96");
+    assert!(server_connected, "Server should connect with MTU 96");
+}
+
+fn advance_fragmented_handshake(
+    ep: &mut Dtls,
+    now: Instant,
+    packets: Vec<Vec<u8>>,
+) -> DrainedOutputs {
+    ep.handle_timeout(now).expect("handshake timeout");
+    let mut output = drain_outputs(ep);
+    for packet in packets {
+        ep.handle_packet(&packet).expect("deliver handshake packet");
+        let drained = drain_outputs(ep);
+        output.connected |= drained.connected;
+        output.packets.extend(drained.packets);
+    }
+    output
 }

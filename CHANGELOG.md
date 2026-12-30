@@ -1,5 +1,25 @@
 # Unreleased
 
+# 0.10.0
+
+  * Fix handshake stalls on repacked DTLS 1.3 retransmissions #234
+  * Drop excess packets and remove `Error::ReceiveQueueFull` (breaking) #233
+  * Allow disabling DTLS-SRTP with empty `srtp_profiles` #232
+  * Ignore stale plaintext handshakes after DTLS 1.3 connects #231
+  * Stop reading a datagram after 4 of its records fail decryption #230
+  * Ignore DTLS 1.2 handshake decryption failures #230
+  * Pace repeated DTLS 1.3 handshake ACKs after packet loss #228
+  * Generate self-signed certificates via crypto provider (breaking) #225
+  * Fix DTLS 1.3 panic when a handshake flight needs more than 12 records #224
+  * Add X25519MLKEM768 key exchange for DTLS 1.3 #221
+  * Return `BufferTooSmall` for `PeerCert` when the poll buffer is too small #218
+  * Draw handshake randoms, cookie secrets, nonces and jitter from `secure_random` #219
+  * Configure SRTP profiles with server preference order for DTLS 1.2/1.3 (breaking) #215
+  * Add ECDHE_PSK_CHACHA20_POLY1305_SHA256 for DTLS 1.2 #207
+  * Reject unsupported curves and unoffered groups in DTLS 1.2 key exchange #207
+  * Deny compiler warnings across CI feature configurations #210
+  * Zero `KeyingMaterial` on drop #217
+
 # 0.9.0
 
   * Update yanked crypto-bigint and remove unused cargo-deny licenses #206

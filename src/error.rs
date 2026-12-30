@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::SrtpProfile;
 use crate::dtls12::message::Dtls12CipherSuite;
 use crate::types::CompressionMethod;
 use crate::types::Dtls13CipherSuite;
@@ -31,8 +32,6 @@ pub enum Error {
     SecurityError(SecurityError),
     /// PSK (Pre-Shared Key) error.
     PskError(PskError),
-    /// Incoming queue exceeded capacity.
-    ReceiveQueueFull,
     /// Outgoing queue exceeded capacity.
     TransmitQueueFull,
     /// A saved DTLS 1.3 handshake record exhausted its bounded transmission history.
@@ -79,6 +78,10 @@ pub enum UnexpectedMessageError {
     PskClientKeyExchangeInEcdhePath,
     /// An ECDHE `ClientKeyExchange` was received while processing a PSK suite.
     EcdheClientKeyExchangeInPskPath,
+    /// A non-ECDHE_PSK `ServerKeyExchange` was received while processing an ECDHE_PSK suite.
+    ServerKeyExchangeNotEcdhePsk,
+    /// A non-ECDHE_PSK `ClientKeyExchange` was received while processing an ECDHE_PSK suite.
+    ClientKeyExchangeNotEcdhePsk,
     /// A DTLS 1.3 `CertificateRequest` context was shorter than declared.
     CertificateRequestContextTruncated,
     /// A DTLS 1.3 `CertificateRequest` extension block was shorter than declared.
@@ -219,6 +222,8 @@ pub enum CryptoError {
         /// The hash algorithm requested by the caller.
         requested: HashAlgorithm,
     },
+    /// The key provider cannot generate a signing key for this scheme.
+    UnsupportedSigningKeyScheme(SignatureScheme),
     /// A signing key group does not support the requested hash algorithm.
     SigningKeyUnsupportedHash {
         /// The key group used for signing.
@@ -330,6 +335,8 @@ pub enum CryptoOperation {
     CompleteKeyExchange,
     /// Generate an ephemeral key.
     GenerateEphemeralKey,
+    /// Generate a signing key.
+    GenerateSigningKey,
     /// Compute a public key.
     ComputePublicKey,
     /// Fill a buffer with random bytes.
@@ -436,6 +443,10 @@ pub enum SecurityError {
     ServerSelectedDisallowedCipherSuite(Dtls12CipherSuite),
     /// The server selected a DTLS 1.3 cipher suite disallowed by configuration.
     ServerSelectedDisallowedDtls13CipherSuite(Dtls13CipherSuite),
+    /// The server selected an SRTP profile that the client did not offer.
+    ServerSelectedDisallowedSrtpProfile(SrtpProfile),
+    /// The server sent an unsolicited `use_srtp` extension.
+    UnexpectedUseSrtpExtension,
     /// DTLS 1.2 extended master secret was required but not negotiated.
     ExtendedMasterSecretNotNegotiated,
     /// No mutually acceptable cipher suite was found.
@@ -551,6 +562,8 @@ pub enum ConfigError {
     InvalidHandshakeTimeout,
     /// The initial flight RTO is zero or greater than 3650 days.
     InvalidFlightStartRto,
+    /// The SRTP profile list contains duplicates.
+    InvalidSrtpProfiles,
     /// Cipher-suite filtering removed every available suite.
     NoCipherSuitesAfterFiltering,
     /// A PSK resolver is configured but no PSK cipher suite remains enabled.
@@ -779,7 +792,6 @@ impl fmt::Display for Error {
             Error::CertificateError(err) => write!(f, "certificate error: {err}"),
             Error::SecurityError(err) => write!(f, "security error: {err}"),
             Error::PskError(err) => write!(f, "psk error: {err}"),
-            Error::ReceiveQueueFull => write!(f, "receive queue full"),
             Error::TransmitQueueFull => write!(f, "transmit queue full"),
             Error::TransmitHistoryFull => write!(f, "transmit record-number history full"),
             Error::IncompleteServerHello => write!(f, "incomplete ServerHello"),
@@ -817,6 +829,12 @@ impl fmt::Display for UnexpectedMessageError {
             }
             Self::EcdheClientKeyExchangeInPskPath => {
                 write!(f, "ECDHE ClientKeyExchange in PSK path")
+            }
+            Self::ServerKeyExchangeNotEcdhePsk => {
+                write!(f, "expected an ECDHE_PSK ServerKeyExchange")
+            }
+            Self::ClientKeyExchangeNotEcdhePsk => {
+                write!(f, "expected an ECDHE_PSK ClientKeyExchange")
             }
             Self::CertificateRequestContextTruncated => {
                 write!(f, "CertificateRequest context truncated")
@@ -963,6 +981,9 @@ impl fmt::Display for CryptoError {
                 f,
                 "signing key is locked to {key_hash:?} but {requested:?} was requested"
             ),
+            Self::UnsupportedSigningKeyScheme(scheme) => {
+                write!(f, "cannot generate a signing key for {scheme:?}")
+            }
             Self::SigningKeyUnsupportedHash { group, hash } => {
                 write!(f, "{group:?} key does not support hash algorithm {hash:?}")
             }
@@ -1024,6 +1045,7 @@ impl fmt::Display for CryptoOperation {
             Self::StartKeyExchange => "key exchange start",
             Self::CompleteKeyExchange => "key exchange completion",
             Self::GenerateEphemeralKey => "ephemeral key generation",
+            Self::GenerateSigningKey => "signing key generation",
             Self::ComputePublicKey => "public key computation",
             Self::FillRandom => "random generation",
             Self::ComputeHmac => "HMAC computation",
@@ -1127,6 +1149,12 @@ impl fmt::Display for SecurityError {
             }
             Self::ServerSelectedDisallowedDtls13CipherSuite(suite) => {
                 write!(f, "server selected disallowed cipher suite: {suite:?}")
+            }
+            Self::ServerSelectedDisallowedSrtpProfile(profile) => {
+                write!(f, "server selected disallowed SRTP profile: {profile}")
+            }
+            Self::UnexpectedUseSrtpExtension => {
+                write!(f, "server sent unsolicited use_srtp extension")
             }
             Self::ExtendedMasterSecretNotNegotiated => {
                 write!(f, "extended master secret not negotiated")
@@ -1243,6 +1271,9 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidFlightStartRto => {
                 write!(f, "flight_start_rto must be nonzero and at most 3650 days")
+            }
+            Self::InvalidSrtpProfiles => {
+                write!(f, "srtp_profiles must contain no duplicates")
             }
             Self::NoCipherSuitesAfterFiltering => write!(
                 f,

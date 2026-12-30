@@ -35,12 +35,17 @@
 //!   - `ECDHE_ECDSA_CHACHA20_POLY1305_SHA256`
 //! - **PSK cipher suites (TLS 1.2 over DTLS)**
 //!   - `PSK_AES128_CCM_8`
+//!   - `ECDHE_PSK_CHACHA20_POLY1305_SHA256`
 //! - **Cipher suites (TLS 1.3 over DTLS)**
 //!   - `TLS_AES_128_GCM_SHA256`
 //!   - `TLS_AES_256_GCM_SHA384`
 //!   - `TLS_CHACHA20_POLY1305_SHA256`
 //! - **AEAD**: AES‑GCM 128/256, ChaCha20‑Poly1305 (no CBC/EtM modes).
 //! - **Key exchange**: ECDHE (P‑256/P‑384), X25519
+//! - **Post-quantum key exchange**: Both built-in providers support X25519MLKEM768 for DTLS 1.3.
+//!   Explicit DTLS 1.3 clients send their preferred share immediately, fragmenting the ClientHello as needed.
+//!   Auto clients send a classical share and offer the hybrid group for HelloRetryRequest.
+//!   Servers prefer the hybrid group when both peers support it. Certificate signatures remain ECDSA.
 //! - **Signatures**: ECDSA P‑256/SHA‑256, ECDSA P‑384/SHA‑384
 //! - **DTLS‑SRTP**: Exports keying material for `SRTP_AEAD_AES_256_GCM`,
 //!   `SRTP_AEAD_AES_128_GCM`, and `SRTP_AES128_CM_SHA1_80` ([RFC 5764], [RFC 7714]).
@@ -362,7 +367,11 @@ fn client_hello_handshake(packet: &[u8]) -> Option<&[u8]> {
 /// minimum a real DTLS 1.2 ClientHello can carry. A header-only fake
 /// or a CH whose declared length cannot fit a valid 1.2 body fails the
 /// check.
-#[cfg(all(test, feature = "rcgen"))]
+#[cfg(all(
+    test,
+    feature = "rcgen",
+    any(feature = "aws-lc-rs", feature = "rust-crypto")
+))]
 fn looks_like_client_hello(packet: &[u8]) -> bool {
     let Some(record_body) = client_hello_handshake(packet) else {
         return false;
@@ -403,11 +412,7 @@ fn looks_like_client_hello(packet: &[u8]) -> bool {
     // half — anything below this cannot be a real CH.
     const MIN_CH_BODY: usize = 41;
     let is_unfragmented = frag_len == length;
-    if is_unfragmented && length < MIN_CH_BODY {
-        return false;
-    }
-
-    true
+    !(is_unfragmented && length < MIN_CH_BODY)
 }
 
 /// Peek at a buffered DTLS 1.2 ClientHello to decide whether the auto-sense
@@ -531,7 +536,9 @@ impl Dtls {
     /// **Client role** ([`set_active(true)`](Self::set_active)): the
     /// instance sends a hybrid ClientHello compatible with both DTLS 1.2
     /// and 1.3 servers and forks into the correct handshake once the
-    /// server responds. If the configuration only enables PSK DTLS 1.2
+    /// server responds. The probe requires a classical key exchange group.
+    /// Use [`new_13`](Self::new_13) for a hybrid-only group configuration.
+    /// If the configuration only enables PSK DTLS 1.2
     /// suites, `new_auto` delegates to the DTLS 1.2 PSK state machine.
     pub fn new_auto(config: Arc<Config>, certificate: DtlsCertificate, now: Instant) -> Self {
         let inner = if is_dtls12_psk_only(config.as_ref()) {
@@ -721,6 +728,12 @@ impl Dtls {
         // Auto-sense client: resolve version on first server response
         let version = auto::server_hello_version(packet);
 
+        // The first fragment identifies the version. An earlier continuation
+        // can be recovered by the versioned engine on flight retransmission.
+        if matches!(version, auto::DetectedVersion::Continuation) {
+            return Ok(());
+        }
+
         // Check version before taking inner — returning an error
         // while inner is None would leave us unable to poll/timeout.
         if matches!(version, auto::DetectedVersion::Unknown) {
@@ -758,7 +771,7 @@ impl Dtls {
                 self.inner = Some(Inner::Client13(client13));
                 Ok(())
             }
-            auto::DetectedVersion::Unknown => unreachable!(),
+            auto::DetectedVersion::Unknown | auto::DetectedVersion::Continuation => unreachable!(),
         }
     }
 
@@ -963,8 +976,11 @@ impl fmt::Debug for Output<'_> {
     }
 }
 
-#[cfg(test)]
-#[cfg(feature = "rcgen")]
+#[cfg(all(
+    test,
+    feature = "rcgen",
+    any(feature = "aws-lc-rs", feature = "rust-crypto")
+))]
 mod test {
     use std::panic::UnwindSafe;
 
@@ -1036,6 +1052,70 @@ mod test {
         dtls.set_active(true);
         assert!(dtls.is_active());
         assert!(matches!(dtls.inner, Some(Inner::ClientPending(_))));
+    }
+
+    #[test]
+    fn client_hello_preserves_configured_srtp_order() {
+        type Constructor = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+
+        for profiles in [
+            &[
+                SrtpProfile::AES128_CM_SHA1_80,
+                SrtpProfile::AEAD_AES_256_GCM,
+            ][..],
+            &[SrtpProfile::AEAD_AES_128_GCM][..],
+        ] {
+            for (constructor, dtls12) in [
+                (Dtls::new_12 as Constructor, true),
+                (Dtls::new_13 as Constructor, false),
+                (Dtls::new_auto as Constructor, false),
+            ] {
+                let config = Config::builder()
+                    .mtu(1800)
+                    .srtp_profiles(profiles)
+                    .build()
+                    .expect("client config");
+                let cert = generate_self_signed_certificate().expect("client certificate");
+                let now = Instant::now();
+                let mut client = constructor(Arc::new(config), cert, now);
+                client.set_active(true);
+                client.handle_timeout(now).expect("start handshake");
+                let mut buffer = [0; 2048];
+                let mut packets = 0;
+                loop {
+                    match client.poll_output(&mut buffer) {
+                        Output::Packet(packet) => {
+                            assert_eq!(packet[13], 1, "expected ClientHello");
+                            let body = &packet[25..];
+                            let offered: Vec<SrtpProfile> = if dtls12 {
+                                dtls12::message::ClientHello::parse(body, 0)
+                                    .expect("parse DTLS 1.2 ClientHello")
+                                    .1
+                                    .srtp_profiles()
+                                    .expect("use_srtp extension")
+                                    .iter()
+                                    .map(|id| (*id).into())
+                                    .collect()
+                            } else {
+                                dtls13::message::ClientHello::parse_allow_unknown_suites(body, 0)
+                                    .expect("parse DTLS 1.3 or hybrid ClientHello")
+                                    .1
+                                    .srtp_profiles()
+                                    .expect("use_srtp extension")
+                                    .iter()
+                                    .map(|id| (*id).into())
+                                    .collect()
+                            };
+                            assert_eq!(offered, profiles);
+                            packets += 1;
+                        }
+                        Output::Timeout(_) => break,
+                        output => panic!("unexpected initial client output: {output:?}"),
+                    }
+                }
+                assert_eq!(packets, 1, "expected one unfragmented ClientHello");
+            }
+        }
     }
 
     #[test]

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "rcgen")]
 use dimpl::certificate::generate_self_signed_certificate;
 use dimpl::{Config, Dtls, Output};
 
@@ -51,7 +50,97 @@ fn dtls13_ack_record_for_records(seq: u64, records: &[(u64, u64)]) -> Vec<u8> {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
+fn peer_cert_reports_buffer_too_small_and_is_retained() {
+    let _ = env_logger::try_init();
+
+    let client_cert = generate_self_signed_certificate().expect("gen client cert");
+    let server_cert = generate_self_signed_certificate().expect("gen server cert");
+    let server_cert_der = server_cert.certificate.clone();
+    let cert_needed = server_cert_der.len();
+
+    let config = dtls13_config();
+    let mut now = Instant::now();
+
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    client.set_active(true);
+
+    let mut server = Dtls::new_13(config, server_cert, now);
+    server.set_active(false);
+
+    let mut large = vec![0u8; 8192];
+    let mut saw_buffer_too_small = false;
+    let mut peer_cert: Option<Vec<u8>> = None;
+
+    for _ in 0..40 {
+        client.handle_timeout(now).expect("client timeout");
+        server.handle_timeout(now).expect("server timeout");
+
+        deliver_packets(&collect_packets(&mut client), &mut server);
+        deliver_packets(&collect_packets(&mut server), &mut client);
+
+        // Probe with an undersized buffer. Packet outputs may also report
+        // BufferTooSmall; only the peer-certificate size is the case under test.
+        if !saw_buffer_too_small {
+            loop {
+                let mut tiny = [0u8; 8];
+                match client.poll_output(&mut tiny) {
+                    Output::BufferTooSmall { needed } if needed == cert_needed => {
+                        saw_buffer_too_small = true;
+                        match client.poll_output(&mut large) {
+                            Output::PeerCert(cert) => peer_cert = Some(cert.to_vec()),
+                            output => panic!("expected retained PeerCert, got {output:?}"),
+                        }
+                        break;
+                    }
+                    Output::BufferTooSmall { needed } => {
+                        let mut mid = vec![0u8; needed];
+                        match client.poll_output(&mut mid) {
+                            Output::Packet(p) => {
+                                server.handle_packet(p).expect("server handle");
+                            }
+                            Output::PeerCert(cert) => peer_cert = Some(cert.to_vec()),
+                            Output::Connected => {}
+                            Output::Timeout(_) => break,
+                            other => panic!("unexpected after BufferTooSmall({needed}): {other:?}"),
+                        }
+                    }
+                    Output::PeerCert(cert) => {
+                        peer_cert = Some(cert.to_vec());
+                        break;
+                    }
+                    Output::Packet(p) => {
+                        server.handle_packet(p).expect("server handle");
+                    }
+                    Output::Connected => {}
+                    Output::Timeout(_) => break,
+                    _ => {}
+                }
+            }
+        }
+
+        let drained = drain_outputs(&mut client);
+        if let Some(cert) = drained.peer_cert {
+            peer_cert = Some(cert);
+        }
+        deliver_packets(&drained.packets, &mut server);
+
+        if peer_cert.is_some() && saw_buffer_too_small {
+            break;
+        }
+        now += Duration::from_millis(10);
+    }
+
+    assert!(
+        saw_buffer_too_small,
+        "undersized poll buffer should yield BufferTooSmall for PeerCert"
+    );
+    assert_eq!(
+        peer_cert.expect("PeerCert should be retained"),
+        server_cert_der
+    );
+}
+
+#[test]
 fn oversized_application_data_reports_buffer_too_small() {
     let now = Instant::now();
     let (mut client, mut server, _now) = setup_connected_13_pair(now);
@@ -86,7 +175,6 @@ fn oversized_application_data_reports_buffer_too_small() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_malformed_datagram_is_discarded_without_processing_alerts() {
     let _ = env_logger::try_init();
 
@@ -109,7 +197,6 @@ fn dtls13_malformed_datagram_is_discarded_without_processing_alerts() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_too_many_control_records_are_discarded() {
     let _ = env_logger::try_init();
 
@@ -131,7 +218,6 @@ fn dtls13_too_many_control_records_are_discarded() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_discards_too_short_ciphertext_record() {
     let _ = env_logger::try_init();
 
@@ -181,7 +267,6 @@ fn dtls13_discards_too_short_ciphertext_record() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_discards_cid_bit_records() {
     let _ = env_logger::try_init();
 
@@ -223,7 +308,6 @@ fn dtls13_discards_cid_bit_records() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_discards_unauthenticated_ciphertext_without_length_field() {
     let _ = env_logger::try_init();
 
@@ -269,14 +353,13 @@ fn dtls13_discards_unauthenticated_ciphertext_without_length_field() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_recovers_from_corrupted_packet() {
     let _ = env_logger::try_init();
 
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
 
-    let config = dtls13_config();
+    let config = dtls13_config_with_mtu(1150);
 
     let mut now = Instant::now();
 
@@ -340,7 +423,6 @@ fn dtls13_recovers_from_corrupted_packet() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_close_notify_graceful_shutdown() {
     let _ = env_logger::try_init();
     let mut now = Instant::now();
@@ -368,7 +450,6 @@ fn dtls13_close_notify_graceful_shutdown() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_warning_user_canceled_alert_is_ignored() {
     let _ = env_logger::try_init();
 
@@ -416,7 +497,6 @@ fn dtls13_warning_user_canceled_alert_is_ignored() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_unknown_warning_level_alert_is_still_fatal() {
     let _ = env_logger::try_init();
 
@@ -478,7 +558,6 @@ fn drain_expected_app_data(endpoint: &mut Dtls, expected: usize) {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_client_close_after_queued_ack_sends_close_notify() {
     let _ = env_logger::try_init();
 
@@ -529,7 +608,6 @@ fn dtls13_client_close_after_queued_ack_sends_close_notify() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_server_close_after_queued_ack_sends_close_notify() {
     let _ = env_logger::try_init();
 
@@ -580,7 +658,6 @@ fn dtls13_server_close_after_queued_ack_sends_close_notify() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_discards_unknown_epoch_record() {
     let _ = env_logger::try_init();
 
@@ -632,7 +709,6 @@ fn dtls13_discards_unknown_epoch_record() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_discards_truncated_unified_header() {
     let _ = env_logger::try_init();
 
@@ -676,7 +752,6 @@ fn dtls13_discards_truncated_unified_header() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_discards_plaintext_after_handshake() {
     let _ = env_logger::try_init();
 
@@ -733,7 +808,6 @@ fn dtls13_discards_plaintext_after_handshake() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_post_encryption_plaintext_close_notify_is_ignored() {
     let _ = env_logger::try_init();
 
@@ -781,7 +855,6 @@ fn dtls13_post_encryption_plaintext_close_notify_is_ignored() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_post_encryption_plaintext_fatal_alert_is_ignored() {
     let _ = env_logger::try_init();
 
@@ -823,7 +896,6 @@ fn dtls13_post_encryption_plaintext_fatal_alert_is_ignored() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_post_encryption_plaintext_ack_does_not_stop_retransmit() {
     let _ = env_logger::try_init();
 
@@ -877,7 +949,6 @@ fn dtls13_post_encryption_plaintext_ack_does_not_stop_retransmit() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_duplicate_client_hello_still_triggers_retransmit_after_peer_encryption() {
     let _ = env_logger::try_init();
 
@@ -915,7 +986,67 @@ fn dtls13_duplicate_client_hello_still_triggers_retransmit_after_peer_encryption
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
+fn dtls13_connected_server_ignores_stale_plaintext_handshakes() {
+    let _ = env_logger::try_init();
+
+    let (mut client, mut server, now) = setup_connected_13_pair(Instant::now());
+
+    // Plaintext is unauthenticated, so after the handshake it must not make
+    // the server resend its final ACK to the peer.
+    server
+        .handle_packet(&dtls13_stale_finished_record(0x300))
+        .expect("stale plaintext Finished should be ignored");
+    assert!(
+        collect_packets(&mut server).is_empty(),
+        "stale plaintext Finished must not trigger a resend after the handshake"
+    );
+
+    // Many stale records in one datagram must not overflow the transmit queue.
+    let datagram: Vec<u8> = (0..16)
+        .flat_map(|i| dtls13_stale_finished_record(0x301 + i))
+        .collect();
+    server
+        .handle_packet(&datagram)
+        .expect("datagram of stale plaintext records should be ignored");
+    assert!(
+        collect_packets(&mut server).is_empty(),
+        "stale plaintext records must not trigger resends after the handshake"
+    );
+
+    client
+        .send_application_data(b"after-stale-handshakes")
+        .expect("send app data");
+    client.handle_timeout(now).expect("client timeout");
+    let client_out = drain_outputs(&mut client);
+    deliver_packets(&client_out.packets, &mut server);
+
+    server.handle_timeout(now).expect("server timeout");
+    let server_out = drain_outputs(&mut server);
+    assert!(
+        server_out
+            .app_data
+            .iter()
+            .any(|d| d.as_slice() == b"after-stale-handshakes"),
+        "server should accept encrypted app data after stale plaintext handshakes"
+    );
+}
+
+fn dtls13_stale_finished_record(seq: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(22); // Handshake
+    out.extend_from_slice(&[0xFE, 0xFD]); // legacy DTLS record version
+    out.extend_from_slice(&0u16.to_be_bytes()); // epoch 0 plaintext
+    out.extend_from_slice(&seq.to_be_bytes()[2..]); // u48 sequence number
+    out.extend_from_slice(&12u16.to_be_bytes()); // handshake header only
+    out.push(20); // Finished
+    out.extend_from_slice(&[0, 0, 0]); // length
+    out.extend_from_slice(&0u16.to_be_bytes()); // message_seq 0: already processed
+    out.extend_from_slice(&[0, 0, 0]); // fragment_offset
+    out.extend_from_slice(&[0, 0, 0]); // fragment_length
+    out
+}
+
+#[test]
 fn dtls13_alert_bad_certificate() {
     // NOTE: dimpl does not perform certificate chain/trust validation. The library
     // surfaces the peer's leaf certificate via Output::PeerCert and delegates all
@@ -1011,13 +1142,12 @@ fn dtls13_alert_bad_certificate() {
 /// in the ClientHello signature_algorithms extension but could not be verified,
 /// causing handshake failures when a peer selected them.
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_only_functional_signature_schemes_advertised() {
     let _ = env_logger::try_init();
 
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
 
-    let config = dtls13_config();
+    let config = dtls13_config_with_mtu(1150);
 
     let now = Instant::now();
     let mut client = Dtls::new_13(config, client_cert, now);
@@ -1090,7 +1220,6 @@ fn dtls13_only_functional_signature_schemes_advertised() {
 /// would propagate as Err and abort parsing of the entire datagram, causing valid
 /// records after the bad one to be lost.
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_bad_record_does_not_kill_datagram() {
     let _ = env_logger::try_init();
 
@@ -1156,7 +1285,6 @@ fn dtls13_bad_record_does_not_kill_datagram() {
 /// keys were still retained. This test verifies that a delayed old-epoch
 /// packet IS accepted and delivered as application data after a KeyUpdate.
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_old_epoch_record_accepted_after_key_update() {
     let _ = env_logger::try_init();
 
@@ -1248,14 +1376,13 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
 /// the ClientHello size, reducing the server-to-client amplification
 /// factor in DTLS.
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_client_hello_padded_to_mtu() {
     let _ = env_logger::try_init();
 
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
     let mtu = 1150; // default MTU
 
-    let config = dtls13_config();
+    let config = dtls13_config_with_mtu(1150);
 
     let now = Instant::now();
     let mut client = Dtls::new_13(config, client_cert, now);
@@ -1286,7 +1413,6 @@ fn dtls13_client_hello_padded_to_mtu() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_mixed_datagram_during_handshake_bogus_first() {
     //! Test that during handshake, a mixed datagram with bogus plaintext
     //! ApplicationData first and valid handshake record second is handled
@@ -1297,7 +1423,7 @@ fn dtls13_mixed_datagram_during_handshake_bogus_first() {
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
 
-    let config = dtls13_config();
+    let config = dtls13_config_with_mtu(1150);
 
     let now = Instant::now();
 
@@ -1346,7 +1472,6 @@ fn dtls13_mixed_datagram_during_handshake_bogus_first() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_mixed_datagram_plaintext_first_then_valid() {
     //! Post-handshake: a UDP datagram with bogus plaintext ApplicationData FIRST
     //! followed by a valid encrypted record is handled correctly: the bogus
@@ -1425,7 +1550,6 @@ fn dtls13_mixed_datagram_plaintext_first_then_valid() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_mixed_datagram_valid_first_then_bogus() {
     //! Post-handshake: a UDP datagram with a valid encrypted record FIRST
     //! followed by bogus plaintext ApplicationData is handled correctly: the
@@ -1497,7 +1621,6 @@ fn dtls13_mixed_datagram_valid_first_then_bogus() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_half_close_send_then_close() {
     //! After receiving close_notify, the write half remains open per RFC 8446 §6.1.
     //! The local side can send application data (half-close), and the data must
@@ -1551,7 +1674,6 @@ fn dtls13_half_close_send_then_close() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_close_during_handshake_emits_no_packets() {
     //! Call close() on the client while the handshake is in progress.
     //! Per `Dtls::close` API contract, close() during handshake silently
@@ -1606,7 +1728,6 @@ fn dtls13_close_during_handshake_emits_no_packets() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_app_data_delivered_before_close_notify() {
     //! When app data and close_notify arrive in the same batch, the app data
     //! must be delivered before CloseNotify.
@@ -1664,7 +1785,6 @@ fn dtls13_app_data_delivered_before_close_notify() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_close_notify_out_of_order_app_data_accepted() {
     //! Out-of-order app data packets (sequence < close_notify sequence) that
     //! arrive after close_notify must still be accepted and delivered.
@@ -1709,7 +1829,6 @@ fn dtls13_close_notify_out_of_order_app_data_accepted() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_half_closed_local_no_retransmit() {
     //! After close(), in-flight retransmissions (e.g. a pending KeyUpdate
     //! awaiting ACK) must be cancelled. Advancing time past retransmit
@@ -1787,7 +1906,6 @@ fn dtls13_half_closed_local_no_retransmit() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_half_closed_local_transitions_to_closed() {
     //! After client calls close() (HalfClosedLocal), receiving the peer's
     //! close_notify should transition to Closed and emit CloseNotify.
@@ -1854,7 +1972,6 @@ fn dtls13_half_closed_local_transitions_to_closed() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_close_state_matrix() {
     for client_closes_first in [true, false] {
         let (mut client, mut server, _) = setup_connected_13_pair(Instant::now());
@@ -1915,7 +2032,6 @@ fn dtls13_close_state_matrix() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_close_prohibits_further_sends() {
     //! After close(), the sender enters HalfClosedLocal and
     //! send_application_data() must return an error.
@@ -1953,7 +2069,6 @@ fn dtls13_close_prohibits_further_sends() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_half_closed_local_no_ack() {
     //! Per RFC 9147 §5.10 / RFC 8446 §6.1, after sending close_notify, no
     //! further messages (including ACKs) should be sent. This test verifies
@@ -2049,5 +2164,117 @@ fn dtls13_half_closed_local_no_ack() {
     assert!(
         client_out2.packets.is_empty(),
         "Client in HalfClosedLocal should not send any packets"
+    );
+}
+
+/// Regression for #213: with a fragmented server flight and a middle datagram
+/// dropped, a zero-floor timer driver must not busy-loop on handshake ACKs.
+#[test]
+fn handshake_ack_gap_does_not_busy_loop() {
+    // Fragment an ordinary certificate flight without requiring a separate crypto backend.
+    let cfg = |seed| {
+        Arc::new(
+            Config::builder()
+                .mtu(220)
+                .dangerously_set_rng_seed(seed)
+                .build()
+                .unwrap(),
+        )
+    };
+    let t0 = Instant::now();
+    let mut client = Dtls::new_13(
+        cfg(1),
+        generate_self_signed_certificate().expect("client certificate"),
+        t0,
+    );
+    let mut server = Dtls::new_13(
+        cfg(2),
+        generate_self_signed_certificate().expect("server certificate"),
+        t0,
+    );
+    client.set_active(true);
+    server.set_active(false);
+    client.handle_timeout(t0).unwrap();
+    server.handle_timeout(t0).unwrap();
+
+    let mut now = t0;
+    let mut buf = vec![0u8; 65536];
+    let mut server_sent = 0usize;
+    let mut same_instant_wakes = 0usize;
+    let mut connected = false;
+    let mut client_timeout = t0;
+    let mut server_timeout = t0;
+    // Datagram 0 is HelloRetryRequest; drop a middle flight datagram once.
+    let drop_index = 2usize;
+
+    while now < t0 + Duration::from_secs(10) {
+        if client_timeout <= now && client.handle_timeout(now).is_err() {
+            break;
+        }
+        if server_timeout <= now && server.handle_timeout(now).is_err() {
+            break;
+        }
+
+        loop {
+            let mut client_packets = Vec::new();
+            let mut server_packets = Vec::new();
+            loop {
+                match client.poll_output(&mut buf) {
+                    Output::Packet(p) => client_packets.push(p.to_vec()),
+                    Output::Timeout(t) => {
+                        client_timeout = t;
+                        break;
+                    }
+                    Output::Connected => connected = true,
+                    _ => {}
+                }
+            }
+            loop {
+                match server.poll_output(&mut buf) {
+                    Output::Packet(p) => server_packets.push(p.to_vec()),
+                    Output::Timeout(t) => {
+                        server_timeout = t;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            for p in &client_packets {
+                let _ = server.handle_packet(p);
+            }
+            for p in &server_packets {
+                if server_sent != drop_index {
+                    let _ = client.handle_packet(p);
+                }
+                server_sent += 1;
+            }
+
+            if client_packets.is_empty() && server_packets.is_empty() {
+                break;
+            }
+        }
+
+        if connected {
+            break;
+        }
+
+        // Zero floor: take the earlier of the two timeouts (issue #213 driver).
+        let next = client_timeout.max(now).min(server_timeout.max(now));
+        if next <= now {
+            same_instant_wakes += 1;
+            assert!(
+                same_instant_wakes < 200,
+                "busy-looped on zero-delay handshake ACKs while a flight gap remained"
+            );
+        } else {
+            same_instant_wakes = 0;
+            now = next;
+        }
+    }
+
+    assert!(
+        connected,
+        "handshake should complete after retransmission without spinning"
     );
 }

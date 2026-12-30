@@ -3,9 +3,69 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::{Config, Dtls, SrtpProfile};
+use dimpl::Dtls;
+#[cfg(feature = "rcgen")]
+use dimpl::{Config, SrtpProfile};
 
 use crate::common::*;
+#[cfg(feature = "rcgen")]
+use crate::shared::{SRTP_PROFILE_CASES, handshake_with_srtp};
+
+#[test]
+#[cfg(feature = "rcgen")]
+fn dtls12_configured_srtp_order_and_allowlist() {
+    for cookie in [false, true] {
+        for (client_profiles, server_profiles, expected) in SRTP_PROFILE_CASES {
+            let (client, server) = handshake_with_srtp(
+                Dtls::new_12,
+                Dtls::new_12,
+                Some(&client_profiles),
+                Some(&server_profiles),
+                cookie,
+            );
+            let (client_key, client_profile) = client.keying_material.expect("client SRTP keys");
+            let (server_key, server_profile) = server.keying_material.expect("server SRTP keys");
+            assert_eq!(client_profile, expected, "cookie={cookie}");
+            assert_eq!(server_profile, client_profile);
+            assert_eq!(client_key, server_key);
+            assert_eq!(client_key.len(), client_profile.keying_material_len());
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "rcgen")]
+fn dtls12_configured_srtp_default_server_behavior() {
+    let (client, _) = handshake_with_srtp(
+        Dtls::new_12,
+        Dtls::new_12,
+        Some(&[
+            SrtpProfile::AEAD_AES_128_GCM,
+            SrtpProfile::AES128_CM_SHA1_80,
+        ]),
+        None,
+        true,
+    );
+    assert_eq!(
+        client.keying_material.expect("client SRTP keys").1,
+        SrtpProfile::AEAD_AES_128_GCM,
+        "unoffered profile 8 must not be selected",
+    );
+}
+
+#[test]
+#[cfg(feature = "rcgen")]
+fn dtls12_disjoint_srtp_profiles_complete_without_srtp_keys() {
+    let (client, server) = handshake_with_srtp(
+        Dtls::new_12,
+        Dtls::new_12,
+        Some(&[SrtpProfile::AES128_CM_SHA1_80]),
+        Some(&[SrtpProfile::AEAD_AES_256_GCM]),
+        true,
+    );
+    assert!(client.keying_material.is_none());
+    assert!(server.keying_material.is_none());
+}
 
 #[test]
 #[cfg(feature = "rcgen")]
@@ -730,7 +790,7 @@ fn dtls12_handshake_client_certificate_auth() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
+#[cfg(all(feature = "rcgen", feature = "aws-lc-rs"))]
 fn dtls12_handshake_secp384r1_key_exchange() {
     //! Configure to use only P-384 for key exchange, complete the handshake,
     //! and verify both sides reach connected.
@@ -956,6 +1016,7 @@ fn dtls12_full_flight_is_deterministic_for_a_seed() {
     //! already comes from the engine's SeededRng.
 
     use crate::ossl_helper::{DtlsCertOptions, DtlsPKeyType, OsslDtlsCert};
+    use dimpl::Config;
 
     // One certificate per role, shared across every handshake in this test, so
     // certificate bytes cannot perturb the comparison.
@@ -1045,4 +1106,85 @@ fn dtls12_full_flight_is_deterministic_for_a_seed() {
     assert!(!same_a.is_empty(), "handshake must emit datagrams");
     assert_eq!(same_a, same_b, "same seed must reproduce the flight");
     assert_ne!(same_a, diff, "different seeds must differ");
+}
+
+#[test]
+#[cfg(feature = "rcgen")]
+fn dtls12_client_rejects_non_named_curve() {
+    //! Rewrite the ServerKeyExchange curve_type to explicit_prime; the client must
+    //! reject it as unsupported rather than fail later on the signature.
+
+    use dimpl::certificate::generate_self_signed_certificate;
+    use dimpl::{Error, SecurityError};
+
+    let config = dtls12_config();
+    let now = Instant::now();
+
+    let client_cert = generate_self_signed_certificate().expect("gen client cert");
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    client.set_active(true);
+
+    let server_cert = generate_self_signed_certificate().expect("gen server cert");
+    let mut server = Dtls::new_12(config, server_cert, now);
+    server.set_active(false);
+
+    let error = client_error_with_tampered_server(&mut client, &mut server, |datagram| {
+        if let Some(body) = server_key_exchange_body_mut(datagram) {
+            body[0] = 1; // curve_type: explicit_prime
+        }
+    });
+
+    assert!(
+        matches!(
+            error,
+            Some(Error::SecurityError(
+                SecurityError::UnsupportedKeyExchangeAlgorithm
+            ))
+        ),
+        "expected UnsupportedKeyExchangeAlgorithm, got {error:?}"
+    );
+}
+
+#[test]
+#[cfg(feature = "rcgen")]
+fn dtls12_client_rejects_group_it_did_not_offer() {
+    //! The client offers only X25519; rewrite the ServerKeyExchange group to P-256,
+    //! which the provider supports but the client's kx_groups filter excludes. The
+    //! client must reject the group rather than fail later on the signature.
+
+    use dimpl::certificate::generate_self_signed_certificate;
+    use dimpl::{CryptoError, Error, NamedGroup};
+
+    let client_config = Arc::new(
+        Config::builder()
+            .kx_groups(&[NamedGroup::X25519])
+            .build()
+            .expect("build X25519-only client config"),
+    );
+    let now = Instant::now();
+
+    let client_cert = generate_self_signed_certificate().expect("gen client cert");
+    let mut client = Dtls::new_12(client_config, client_cert, now);
+    client.set_active(true);
+
+    let server_cert = generate_self_signed_certificate().expect("gen server cert");
+    let mut server = Dtls::new_12(dtls12_config(), server_cert, now);
+    server.set_active(false);
+
+    let error = client_error_with_tampered_server(&mut client, &mut server, |datagram| {
+        if let Some(body) = server_key_exchange_body_mut(datagram) {
+            // named_group follows the one-byte curve_type
+            body[1..3].copy_from_slice(&NamedGroup::Secp256r1.as_u16().to_be_bytes());
+        }
+    });
+
+    assert!(
+        matches!(
+            error,
+            Some(Error::CryptoError(CryptoError::UnsupportedEcdheNamedGroup(
+                NamedGroup::Secp256r1
+            )))
+        ),
+        "expected UnsupportedEcdheNamedGroup(Secp256r1), got {error:?}"
+    );
 }

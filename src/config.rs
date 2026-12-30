@@ -7,7 +7,7 @@ use crate::crypto::{CryptoProvider, SupportedDtls12CipherSuite};
 use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup};
 use crate::dtls12::message::Dtls12CipherSuite;
 use crate::types::{Dtls13CipherSuite, NamedGroup};
-use crate::{ConfigError, Error};
+use crate::{ConfigError, Error, SecurityError, SrtpProfile};
 
 const MAX_TIMING_DURATION: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 
@@ -52,10 +52,10 @@ pub enum Psk {
     },
 }
 
-#[cfg(feature = "aws-lc-rs")]
+#[cfg(all(test, feature = "aws-lc-rs"))]
 use crate::crypto::aws_lc_rs;
 
-#[cfg(feature = "rust-crypto")]
+#[cfg(all(test, feature = "rust-crypto"))]
 use crate::crypto::rust_crypto;
 
 /// DTLS configuration shared by all connections.
@@ -76,7 +76,8 @@ pub struct Config {
     aead_encryption_limit: u64,
     dtls12_cipher_suites: Option<Vec<Dtls12CipherSuite>>,
     dtls13_cipher_suites: Option<Vec<Dtls13CipherSuite>>,
-    kx_groups: Option<Vec<NamedGroup>>,
+    kx_groups: Vec<&'static dyn SupportedKxGroup>,
+    srtp_profiles: Option<Vec<SrtpProfile>>,
     psk: Option<Psk>,
 }
 
@@ -98,6 +99,7 @@ impl Config {
             dtls12_cipher_suites: None,
             dtls13_cipher_suites: None,
             kx_groups: None,
+            srtp_profiles: None,
             psk: None,
         }
     }
@@ -110,7 +112,7 @@ impl Config {
         self.mtu
     }
 
-    /// Max amount of incoming packets to buffer before rejecting more input.
+    /// Max amount of incoming packets to buffer before dropping more input.
     #[inline(always)]
     pub fn max_queue_rx(&self) -> usize {
         self.max_queue_rx
@@ -141,8 +143,8 @@ impl Config {
     /// roundtrip for DoS protection: HelloVerifyRequest in DTLS 1.2,
     /// HelloRetryRequest with a cookie in DTLS 1.3.
     ///
-    /// When false, the server proceeds directly to ServerHello without
-    /// a cookie exchange.
+    /// When false, the server skips the cookie exchange. A DTLS 1.3 server
+    /// can still send a HelloRetryRequest to request a different key share.
     #[inline(always)]
     pub fn use_server_cookie(&self) -> bool {
         self.use_server_cookie
@@ -182,6 +184,7 @@ impl Config {
     /// When set, most non-cryptographic randomness (backoff jitter, TLS random bytes,
     /// AEAD nonces, cookie secrets) will be deterministic based on this seed.
     /// This is useful for testing and reproducibility.
+    /// Without a seed, these values come from the crypto provider's `secure_random`.
     ///
     /// Note: Cryptographic operations (key exchange, signatures) always use
     /// secure system randomness regardless of this setting.
@@ -273,19 +276,51 @@ impl Config {
             })
     }
 
+    /// Explicitly configured SRTP profiles, in the supplied order.
+    ///
+    /// Returns `None` when the default list is used, or `Some(&[])` when
+    /// DTLS-SRTP is disabled.
+    pub fn srtp_profiles(&self) -> Option<&[SrtpProfile]> {
+        self.srtp_profiles.as_deref()
+    }
+
+    pub(crate) fn effective_srtp_profiles(&self) -> &[SrtpProfile] {
+        self.srtp_profiles().unwrap_or(SrtpProfile::ALL)
+    }
+
+    pub(crate) fn validate_use_srtp(&self, present: bool) -> Result<(), Error> {
+        if present && self.effective_srtp_profiles().is_empty() {
+            return Err(SecurityError::UnexpectedUseSrtpExtension.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_srtp_profile(&self, profile: SrtpProfile) -> Result<(), Error> {
+        if !self.effective_srtp_profiles().contains(&profile) {
+            return Err(SecurityError::ServerSelectedDisallowedSrtpProfile(profile).into());
+        }
+        Ok(())
+    }
+
     /// Allowed key exchange groups, filtered by the config's allow-list.
     ///
-    /// Returns all provider-supported key exchange groups when no filter
-    /// is set. When a filter is set via the builder's `kx_groups` method,
-    /// only groups in both the provider and the filter are returned.
+    /// Groups follow the explicit builder order, or provider order by default.
     pub fn kx_groups(&self) -> impl Iterator<Item = &'static dyn SupportedKxGroup> + '_ {
-        let filter = self.kx_groups.as_ref();
-        self.crypto_provider
-            .supported_kx_groups()
-            .filter(move |kx| match filter {
-                Some(list) => list.contains(&kx.name()),
-                None => true,
-            })
+        self.kx_groups.iter().copied()
+    }
+
+    pub(crate) fn initial_auto_kx_group(&self) -> Option<&'static dyn SupportedKxGroup> {
+        let mut groups = self.kx_groups();
+        let first = groups.next()?;
+        if first.name() == NamedGroup::X25519MLKEM768 {
+            let x25519 = self
+                .kx_groups()
+                .find(|group| group.name() == NamedGroup::X25519);
+            return x25519
+                .or_else(|| groups.find(|group| group.name().is_supported()))
+                .or(Some(first));
+        }
+        Some(first)
     }
 }
 
@@ -305,6 +340,7 @@ pub struct ConfigBuilder {
     dtls12_cipher_suites: Option<Vec<Dtls12CipherSuite>>,
     dtls13_cipher_suites: Option<Vec<Dtls13CipherSuite>>,
     kx_groups: Option<Vec<NamedGroup>>,
+    srtp_profiles: Option<Vec<SrtpProfile>>,
     psk: Option<Psk>,
 }
 
@@ -318,7 +354,7 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set the max amount of incoming packets to buffer before rejecting more input.
+    /// Set the max amount of incoming packets to buffer before dropping more input.
     ///
     /// Defaults to 30.
     pub fn max_queue_rx(mut self, max_queue_rx: usize) -> Self {
@@ -355,8 +391,8 @@ impl ConfigBuilder {
     /// roundtrip for DoS protection: HelloVerifyRequest in DTLS 1.2,
     /// HelloRetryRequest with a cookie in DTLS 1.3.
     ///
-    /// When false, the server proceeds directly to ServerHello without
-    /// a cookie exchange.
+    /// When false, the server skips the cookie exchange. A DTLS 1.3 server
+    /// can still send a HelloRetryRequest to request a different key share.
     pub fn use_server_cookie(mut self, use_cookie: bool) -> Self {
         self.use_server_cookie = use_cookie;
         self
@@ -427,6 +463,7 @@ impl ConfigBuilder {
     /// AEAD nonces, cookie secrets) will be deterministic based on this seed.
     ///
     /// This is useful for testing and reproducibility.
+    /// Without a seed, these values come from the crypto provider's `secure_random`.
     ///
     /// Note: Cryptographic operations (key exchange, signatures) always use
     /// secure system randomness regardless of this setting.
@@ -467,12 +504,49 @@ impl ConfigBuilder {
         self
     }
 
+    /// Replace the default SRTP profile list with the supplied list and order.
+    ///
+    /// Clients advertise this order; servers select their first shared profile
+    /// in this order for both DTLS 1.2 and 1.3.
+    /// An empty list disables DTLS-SRTP.
+    /// The list must contain no duplicates; otherwise
+    /// [`Self::build`] returns [`ConfigError::InvalidSrtpProfiles`].
+    ///
+    /// When unset, [`SrtpProfile::ALL`] is used.
+    ///
+    /// ```
+    /// use dimpl::{Config, SrtpProfile};
+    ///
+    /// # #[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
+    /// # {
+    /// let config = Config::builder()
+    ///     .srtp_profiles(&[
+    ///         SrtpProfile::AEAD_AES_256_GCM,
+    ///         SrtpProfile::AES128_CM_SHA1_80,
+    ///     ])
+    ///     .build()?;
+    /// # }
+    /// # Ok::<(), dimpl::Error>(())
+    /// ```
+    pub fn srtp_profiles(mut self, profiles: &[SrtpProfile]) -> Self {
+        self.srtp_profiles = Some(profiles.to_vec());
+        self
+    }
+
     /// Restrict which key exchange groups are offered and accepted.
     ///
     /// Only groups present in both this list and the provider will be
     /// used. Order determines preference (first = most preferred).
     ///
-    /// By default all provider-supported key exchange groups are used.
+    /// By default all provider-supported groups are used in provider order.
+    /// Explicit DTLS 1.3 clients send a share for the first group, fragmenting
+    /// the ClientHello as needed. Auto clients start with a classical share
+    /// and advertise the hybrid group for a HelloRetryRequest.
+    /// DTLS 1.2 servers select their first mutually supported classical group.
+    /// DTLS 1.3 servers first select their most preferred mutually supported
+    /// post-quantum group and request its share if needed. If none is shared,
+    /// they accept the first usable classical share in client order, or request
+    /// their first mutually supported classical group when no share is usable.
     pub fn kx_groups(mut self, groups: &[NamedGroup]) -> Self {
         self.kx_groups = Some(groups.to_vec());
         self
@@ -518,16 +592,16 @@ impl ConfigBuilder {
         if self.flight_start_rto.is_zero() || self.flight_start_rto > MAX_TIMING_DURATION {
             return Err(ConfigError::InvalidFlightStartRto.into());
         }
+        if let Some(profiles) = &self.srtp_profiles {
+            let has_duplicates = (0..profiles.len()).any(|i| profiles[..i].contains(&profiles[i]));
+            if has_duplicates {
+                return Err(ConfigError::InvalidSrtpProfiles.into());
+            }
+        }
 
         let crypto_provider = self
             .crypto_provider
-            .or_else(|| CryptoProvider::get_default().cloned());
-
-        #[cfg(feature = "aws-lc-rs")]
-        let crypto_provider = crypto_provider.or_else(|| Some(aws_lc_rs::default_provider()));
-
-        #[cfg(feature = "rust-crypto")]
-        let crypto_provider = crypto_provider.or_else(|| Some(rust_crypto::default_provider()));
+            .or_else(CryptoProvider::resolve_default);
 
         let crypto_provider = crypto_provider.expect(
             "No crypto provider available. Either set one explicitly via \
@@ -580,7 +654,7 @@ impl ConfigBuilder {
         }
 
         // When PSK is configured, at least one negotiable DTLS 1.2 suite must be
-        // a PSK suite. The only PSK suite we implement today is DTLS 1.2 (0xC0A8),
+        // a PSK suite. The PSK suites we implement are all DTLS 1.2,
         // so a surviving DTLS 1.3 suite is not a fallback: Dtls::new_12_psk only
         // speaks DTLS 1.2, and under AuthMode::Psk every non-PSK suite is rejected
         // by CryptoContext::is_cipher_suite_compatible.
@@ -590,41 +664,29 @@ impl ConfigBuilder {
             ));
         }
 
-        // Skip DTLS 1.2 kx-group validation only when the surviving DTLS 1.2
-        // suites are exclusively PSK — those don't negotiate an ECDHE group.
-        // Any cert-based DTLS 1.2 suite left in the filter still needs a
-        // compatible key exchange group, even when PSK is also configured.
-        let has_non_psk_dtls12 = dtls12_suites.iter().any(|cs| !cs.suite().is_psk());
+        // All ECDHE suites, cert or PSK authenticated, require a compatible key
+        // exchange group; plain PSK suites don't negotiate one. Every DTLS 1.3
+        // suite does.
+        let dtls12_needs_kx = dtls12_suites.iter().any(|cs| cs.suite().has_ecc());
+        let dtls13_needs_kx = dtls13_count > 0;
 
         // Validate kx_groups filter: each enabled version needs compatible groups
-        // (PSK-only DTLS 1.2 configs don't need key exchange groups)
-        let filtered_kx = |kx: &&'static dyn SupportedKxGroup| -> bool {
-            match &self.kx_groups {
-                Some(list) => list.contains(&kx.name()),
-                None => true,
-            }
-        };
-        if has_non_psk_dtls12 {
-            let dtls12_kx_count = crypto_provider
-                .supported_kx_groups()
-                .filter(&filtered_kx)
-                .count();
-            if dtls12_kx_count == 0 {
-                return Err(Error::ConfigError(
-                    ConfigError::NoDtls12KeyExchangeGroupsAfterFiltering,
-                ));
-            }
+        // (plain-PSK-only DTLS 1.2 configs don't need key exchange groups)
+        let mut kx_groups: Vec<_> = crypto_provider.supported_kx_groups().collect();
+        if let Some(names) = &self.kx_groups {
+            kx_groups.retain(|group| names.contains(&group.name()));
+            kx_groups.sort_by_key(|group| names.iter().position(|name| *name == group.name()));
         }
-        if dtls13_count > 0 {
-            let kx_count = crypto_provider
-                .supported_kx_groups()
-                .filter(filtered_kx)
-                .count();
-            if kx_count == 0 {
-                return Err(Error::ConfigError(
-                    ConfigError::NoDtls13KeyExchangeGroupsAfterFiltering,
-                ));
-            }
+        let has_dtls12_group = kx_groups.iter().any(|group| group.name().is_supported());
+        if dtls12_needs_kx && !has_dtls12_group {
+            return Err(Error::ConfigError(
+                ConfigError::NoDtls12KeyExchangeGroupsAfterFiltering,
+            ));
+        }
+        if dtls13_needs_kx && kx_groups.is_empty() {
+            return Err(Error::ConfigError(
+                ConfigError::NoDtls13KeyExchangeGroupsAfterFiltering,
+            ));
         }
 
         Ok(Config {
@@ -641,7 +703,8 @@ impl ConfigBuilder {
             aead_encryption_limit: self.aead_encryption_limit,
             dtls12_cipher_suites: self.dtls12_cipher_suites,
             dtls13_cipher_suites: self.dtls13_cipher_suites,
-            kx_groups: self.kx_groups,
+            kx_groups,
+            srtp_profiles: self.srtp_profiles,
             psk: self.psk,
         })
     }
@@ -692,6 +755,7 @@ impl fmt::Debug for Config {
             .field("dtls12_cipher_suites", &self.dtls12_cipher_suites)
             .field("dtls13_cipher_suites", &self.dtls13_cipher_suites)
             .field("kx_groups", &self.kx_groups)
+            .field("srtp_profiles", &self.srtp_profiles)
             .field("psk", &self.psk)
             .finish()
     }
@@ -717,14 +781,25 @@ impl fmt::Debug for ConfigBuilder {
             .field("dtls12_cipher_suites", &self.dtls12_cipher_suites)
             .field("dtls13_cipher_suites", &self.dtls13_cipher_suites)
             .field("kx_groups", &self.kx_groups)
+            .field("srtp_profiles", &self.srtp_profiles)
             .field("psk", &self.psk)
             .finish()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_srtp_profile_lists_are_rejected() {
+        assert!(matches!(
+            Config::builder()
+                .srtp_profiles(&[SrtpProfile::AEAD_AES_256_GCM, SrtpProfile::AEAD_AES_256_GCM])
+                .build(),
+            Err(Error::ConfigError(ConfigError::InvalidSrtpProfiles))
+        ));
+    }
 
     #[test]
     fn timing_defaults() {
@@ -851,13 +926,17 @@ mod tests {
     }
 
     #[test]
-    fn filter_kx_groups() {
+    fn filter_kx_groups_in_configured_order() {
         let config = Config::builder()
-            .kx_groups(&[NamedGroup::Secp256r1])
+            .kx_groups(&[
+                NamedGroup::Secp384r1,
+                NamedGroup::X25519,
+                NamedGroup::Secp384r1,
+            ])
             .build()
             .expect("should accept single kx group");
         let groups: Vec<_> = config.kx_groups().map(|g| g.name()).collect();
-        assert_eq!(groups, &[NamedGroup::Secp256r1]);
+        assert_eq!(groups, &[NamedGroup::Secp384r1, NamedGroup::X25519]);
     }
 
     #[test]
@@ -927,6 +1006,28 @@ mod tests {
             .expect("X25519-only should be accepted for DTLS 1.3-only config");
         let groups: Vec<_> = config.kx_groups().map(|g| g.name()).collect();
         assert_eq!(groups, &[NamedGroup::X25519]);
+    }
+
+    #[test]
+    #[cfg(feature = "rust-crypto")]
+    fn hybrid_group_requires_dtls13() {
+        let provider = rust_crypto::default_provider();
+        let result = Config::builder()
+            .with_crypto_provider(provider.clone())
+            .kx_groups(&[NamedGroup::X25519MLKEM768])
+            .build();
+        assert!(matches!(
+            result,
+            Err(Error::ConfigError(
+                ConfigError::NoDtls12KeyExchangeGroupsAfterFiltering
+            ))
+        ));
+        Config::builder()
+            .with_crypto_provider(provider)
+            .dtls12_cipher_suites(&[])
+            .kx_groups(&[NamedGroup::X25519MLKEM768])
+            .build()
+            .expect("hybrid-only DTLS 1.3 config");
     }
 
     #[test]
@@ -1059,6 +1160,30 @@ mod tests {
                 "expected error when a cert-based DTLS 1.2 suite is enabled \
                  without any kx groups, even alongside PSK"
             ),
+        }
+    }
+
+    #[test]
+    fn ecdhe_psk_only_with_empty_kx_groups_rejected() {
+        struct DummyResolver;
+        impl PskResolver for DummyResolver {
+            fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+                Some(b"key".to_vec())
+            }
+        }
+
+        // ECDHE_PSK authenticates with the PSK but still negotiates an ECDHE
+        // group, so a PSK-only filter that keeps it must have kx groups.
+        let result = Config::builder()
+            .with_psk_server(None, Arc::new(DummyResolver))
+            .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256])
+            .dtls13_cipher_suites(&[])
+            .kx_groups(&[])
+            .build();
+        match result {
+            Err(Error::ConfigError(ConfigError::NoDtls12KeyExchangeGroupsAfterFiltering)) => {}
+            Err(other) => panic!("expected ConfigError, got: {other:?}"),
+            Ok(_) => panic!("expected error for ECDHE_PSK without any kx groups"),
         }
     }
 

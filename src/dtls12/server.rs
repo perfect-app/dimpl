@@ -13,6 +13,7 @@
 // This implementation mirrors the client structure and ordering for a DTLS server.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -35,7 +36,7 @@ use crate::dtls12::message::{MessageType, NamedGroup, NamedGroupVec, ProtocolVer
 use crate::dtls12::message::{ServerHello, SessionId, SignatureAlgorithm};
 use crate::dtls12::message::{SignatureAndHashAlgorithmVec, SrtpProfileId};
 use crate::timer::Timeout;
-use crate::{Config, Error, InternalError, Output};
+use crate::{Config, Error, InternalError, Output, SeededRng};
 
 /// Length of the random dummy PSK used when identity resolution fails.
 /// Fixed so handshake timing does not leak the failure, and long enough
@@ -57,8 +58,8 @@ pub struct Server {
     /// SessionId we provide to the client (unused/resumption not implemented).
     session_id: Option<SessionId>,
 
-    /// Cookie secret for HMAC, generated per-server instance
-    cookie_secret: [u8; 32],
+    /// Cookie secret for HMAC, drawn per-server instance
+    cookie_secret: Option<[u8; 32]>,
 
     /// Storage for extension data
     extension_data: Buf,
@@ -155,8 +156,9 @@ impl Server {
 
     pub(crate) fn new_with_engine(mut engine: Engine, now: Instant) -> Server {
         engine.set_client(false);
+        // Preserve the seeded sequence while deferring provider draws until needed.
+        let cookie_secret = engine.rng.seeded_bytes();
 
-        let cookie_secret: [u8; 32] = engine.rng.random();
         let extension_data = engine.pop_buffer();
         let defragment_buffer = engine.pop_buffer();
 
@@ -222,7 +224,13 @@ impl Server {
 
     pub fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Output<'a> {
         if let Some(event) = self.local_events.pop_front() {
-            return event.into_output(buf, &self.client_certificates);
+            match event.into_output(buf, &self.client_certificates) {
+                Ok(output) => return output,
+                Err((event, needed)) => {
+                    self.local_events.push_front(event);
+                    return Output::BufferTooSmall { needed };
+                }
+            }
         }
         self.engine.poll_output(buf, self.last_now)
     }
@@ -230,7 +238,7 @@ impl Server {
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
         if self.random.is_none() {
-            self.random = Some(Random::new_with_time(now, &mut self.engine.rng));
+            self.random = Some(Random::new_with_time(now, &mut self.engine.rng)?);
         }
         self.engine.handle_timeout(now)?;
         match self.make_progress() {
@@ -377,18 +385,20 @@ impl State {
         // Stateless cookie: require 32-byte cookie matching HMAC(secret, client_random)
         let client_random = ch.random;
         let hmac_provider = server.engine.config().crypto_provider().hmac_provider;
-        let need_cookie = server.engine.config().use_server_cookie();
-        let cookie_valid = !need_cookie
-            || verify_cookie(
-                hmac_provider,
-                &server.cookie_secret,
-                client_random,
-                ch.cookie,
-            );
-        if !cookie_valid {
+        let retry_cookie = if server.engine.config().use_server_cookie() {
+            let secret = server_cookie_secret(&mut server.cookie_secret, &mut server.engine.rng)?;
+            if verify_cookie(hmac_provider, &secret, client_random, ch.cookie) {
+                None
+            } else {
+                Some(compute_cookie(hmac_provider, &secret, client_random)?)
+            }
+        } else {
+            None
+        };
+
+        if let Some(cookie) = retry_cookie {
             debug!("Invalid/missing cookie; sending HelloVerifyRequest");
 
-            let cookie = compute_cookie(hmac_provider, &server.cookie_secret, client_random)?;
             // Start/restart flight timer for server Flight 2 (HelloVerifyRequest)
             server.engine.flight_begin(2);
             server
@@ -409,6 +419,11 @@ impl State {
 
         trace!("Accepted ClientHello cookie; proceeding with handshake");
 
+        // Suites that do an ECDHE exchange are only usable with a group in common
+        // with the client (RFC 8422 §5.1); otherwise a later suite may still work.
+        let has_common_group =
+            negotiate_named_group(server.engine.config(), ch.supported_groups()).is_ok();
+
         // Client offered suites; we pick per client order intersecting allowed and server key compatibility
         let mut selected: Option<Dtls12CipherSuite> = None;
         for s in ch.cipher_suites.iter() {
@@ -417,7 +432,9 @@ impl State {
                 .engine
                 .crypto_context()
                 .is_cipher_suite_compatible(*s);
-            if is_allowed && is_compatible {
+            let needs_group = s.has_ecc();
+            let has_usable_kx = !needs_group || has_common_group;
+            if is_allowed && is_compatible && has_usable_kx {
                 selected = Some(*s);
                 break;
             }
@@ -451,15 +468,10 @@ impl State {
             .into());
         }
 
-        // Select SRTP profile according to server priority: AES256GCM, AES128GCM, then SHA1
+        // Select a shared SRTP profile in the server's configured or default order.
         if let Some(profiles) = client_srtp_profiles {
-            // Map client profile ids to SrtpProfile, then pick our preferred
             let mut selected_profile: Option<SrtpProfile> = None;
-            for preferred in [
-                SrtpProfile::AEAD_AES_256_GCM,
-                SrtpProfile::AEAD_AES_128_GCM,
-                SrtpProfile::AES128_CM_SHA1_80,
-            ] {
+            for &preferred in server.engine.config().effective_srtp_profiles() {
                 if profiles.iter().any(|pid| preferred == (*pid).into()) {
                     selected_profile = Some(preferred);
                     break;
@@ -535,8 +547,12 @@ impl State {
             crate::InvalidStateError::NoCipherSuiteSelected,
         ))?;
 
-        if cs.is_psk() {
-            return self.send_server_key_exchange_psk(server);
+        match cs.as_key_exchange_algorithm() {
+            KeyExchangeAlgorithm::PSK => return self.send_server_key_exchange_psk(server),
+            KeyExchangeAlgorithm::ECDHE_PSK => {
+                return self.send_server_key_exchange_ecdhe_psk(server);
+            }
+            _ => {}
         }
 
         let client_random = server.client_random.ok_or(Error::InvalidState(
@@ -549,23 +565,10 @@ impl State {
         // - client offers, and
         // - server-allowed DTLS 1.2 groups (provider + config filter)
         // Preference follows Config::kx_groups() order.
-        let allowed_named_groups: Vec<NamedGroup> = server
-            .engine
-            .config()
-            .kx_groups()
-            .map(|g| g.name())
-            .collect();
-        let selected_named_group = select_named_group(
+        let selected_named_group = negotiate_named_group(
+            server.engine.config(),
             server.client_supported_groups.as_ref(),
-            &allowed_named_groups,
-        )
-        .ok_or_else(|| {
-            if server.client_supported_groups.is_some() {
-                Error::SecurityError(crate::SecurityError::NoCommonKeyExchangeGroup)
-            } else {
-                Error::CryptoError(crate::CryptoError::NoDtls12KeyExchangeGroupsConfigured)
-            }
-        })?;
+        )?;
 
         // Select signature/hash for SKE by intersecting client's list
         // with our key type, preferring the key's native hash algorithm.
@@ -629,6 +632,45 @@ impl State {
             .engine
             .create_handshake(MessageType::ServerKeyExchange, move |body, _engine| {
                 PskParams::serialize_from_bytes(&hint, body);
+                Ok(())
+            })?;
+
+        // PSK never sends CertificateRequest
+        Ok(Self::SendServerHelloDone)
+    }
+
+    /// ECDHE_PSK ServerKeyExchange: the identity hint (empty if none is configured) and our
+    /// ECDH parameters. They are unsigned: the PSK is mixed into the pre-master secret, so a
+    /// peer without it cannot produce a valid Finished (RFC 5489).
+    fn send_server_key_exchange_ecdhe_psk(
+        self,
+        server: &mut Server,
+    ) -> Result<Self, InternalError> {
+        let named_group = negotiate_named_group(
+            server.engine.config(),
+            server.client_supported_groups.as_ref(),
+        )?;
+        let hint = server
+            .engine
+            .config()
+            .psk_identity_hint()
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default();
+
+        server
+            .engine
+            .create_handshake(MessageType::ServerKeyExchange, move |body, engine| {
+                PskParams::serialize_from_bytes(&hint, body);
+                let kx_buf = engine.pop_buffer();
+                let rng_seed = engine.rng.ephemeral_seed();
+                let pubkey = engine
+                    .crypto_context_mut()
+                    .init_ecdh_server(named_group, kx_buf, rng_seed)
+                    .map_err(Error::CryptoError)?;
+                body.push(CurveType::NamedCurve.as_u8());
+                body.extend_from_slice(&named_group.as_u16().to_be_bytes());
+                body.push(pubkey.len() as u8);
+                body.extend_from_slice(pubkey);
                 Ok(())
             })?;
 
@@ -757,53 +799,55 @@ impl State {
         ))?;
 
         if suite.is_psk() {
-            // Extract PSK identity range before dropping handshake
-            let identity_range = match &ckx.exchange_keys {
-                ExchangeKeys::Psk(keys) => keys.identity_range.clone(),
+            match (suite.as_key_exchange_algorithm(), &ckx.exchange_keys) {
+                (KeyExchangeAlgorithm::PSK, ExchangeKeys::Psk(keys)) => {
+                    // Extract the PSK identity range before dropping handshake
+                    let identity_range = keys.identity_range.clone();
+                    drop(maybe);
+
+                    let psk = resolve_psk(server, identity_range)?;
+                    let crypto = server.engine.crypto_context_mut();
+                    crypto.set_psk(psk);
+                    crypto
+                        .compute_psk_pre_master_secret()
+                        .map_err(Error::CryptoError)?;
+                }
+                (KeyExchangeAlgorithm::ECDHE_PSK, ExchangeKeys::EcdhePsk(keys)) => {
+                    // Extract the PSK identity and public key ranges before dropping handshake
+                    let identity_range = keys.identity.identity_range.clone();
+                    let public_key_range = keys.ecdh.public_key_range.clone();
+                    drop(maybe);
+
+                    let psk = resolve_psk(server, identity_range)?;
+                    let buf = server.engine.pop_buffer();
+                    let client_pub = &server.defragment_buffer[public_key_range];
+                    let crypto = server.engine.crypto_context_mut();
+                    crypto
+                        .compute_shared_secret(client_pub, buf)
+                        .map_err(Error::CryptoError)?;
+                    crypto.set_psk(psk);
+                    crypto
+                        .compute_ecdhe_psk_pre_master_secret()
+                        .map_err(Error::CryptoError)?;
+                }
+                (KeyExchangeAlgorithm::ECDHE_PSK, _) => {
+                    return Err(Error::UnexpectedMessage(
+                        crate::UnexpectedMessageError::ClientKeyExchangeNotEcdhePsk,
+                    )
+                    .into());
+                }
                 _ => {
                     return Err(Error::UnexpectedMessage(
                         crate::UnexpectedMessageError::EcdheClientKeyExchangeInPskPath,
                     )
                     .into());
                 }
-            };
-
-            drop(maybe);
-
-            let identity = &server.defragment_buffer[identity_range];
-            trace!("PSK identity ({} bytes)", identity.len());
-
-            // Resolve PSK via the configured resolver. On failure we derive a
-            // random dummy of fixed length so the handshake proceeds identically
-            // to a valid-identity flow (no timing oracle) and the Finished MAC
-            // is guaranteed to mismatch — not merely likely to.
-            let resolved = server
-                .engine
-                .config()
-                .psk_resolver()
-                .ok_or(Error::PskError(crate::PskError::NoPskResolverConfigured))?
-                .resolve(identity);
-
-            let (psk, psk_valid) = match resolved {
-                Some(key) => (key, true),
-                None => {
-                    let dummy: [u8; DUMMY_PSK_LEN] = server.engine.rng.random();
-                    (dummy.to_vec(), false)
-                }
-            };
-
-            server.psk_valid = Some(psk_valid);
-
-            let crypto = server.engine.crypto_context_mut();
-            crypto.set_psk(psk);
-            crypto
-                .compute_psk_pre_master_secret()
-                .map_err(Error::CryptoError)?;
+            }
         } else {
             // Extract client's public key range before dropping handshake
             let public_key_range = match &ckx.exchange_keys {
                 ExchangeKeys::Ecdh(keys) => keys.public_key_range.clone(),
-                ExchangeKeys::Psk(_) => {
+                ExchangeKeys::Psk(_) | ExchangeKeys::EcdhePsk(_) => {
                     return Err(Error::UnexpectedMessage(
                         crate::UnexpectedMessageError::PskClientKeyExchangeInEcdhePath,
                     )
@@ -1161,6 +1205,19 @@ impl State {
     }
 }
 
+/// The server's cookie secret: drawn from the random source the first time, then kept.
+fn server_cookie_secret(
+    slot: &mut Option<[u8; 32]>,
+    rng: &mut SeededRng,
+) -> Result<[u8; 32], Error> {
+    if let Some(secret) = *slot {
+        return Ok(secret);
+    }
+    let secret = rng.random()?;
+    *slot = Some(secret);
+    Ok(secret)
+}
+
 fn compute_cookie(
     hmac_provider: &dyn crate::crypto::HmacProvider,
     secret: &[u8],
@@ -1194,6 +1251,39 @@ fn verify_cookie(
         Ok(expected) => expected.as_ref().ct_eq(cookie.as_ref()).into(),
         Err(_) => false,
     }
+}
+
+/// Pick the ECDHE group from the client's offer and the server's configured groups.
+fn negotiate_named_group(
+    config: &Config,
+    client_groups: Option<&NamedGroupVec>,
+) -> Result<NamedGroup, Error> {
+    let server_groups = config
+        .kx_groups()
+        .filter(|g| g.name().is_supported())
+        .map(|g| g.name());
+    select_named_group(client_groups, server_groups).ok_or_else(|| {
+        if client_groups.is_some() {
+            Error::SecurityError(crate::SecurityError::NoCommonKeyExchangeGroup)
+        } else {
+            Error::CryptoError(crate::CryptoError::NoDtls12KeyExchangeGroupsConfigured)
+        }
+    })
+}
+
+fn select_named_group(
+    client_groups: Option<&NamedGroupVec>,
+    mut server_groups: impl Iterator<Item = NamedGroup>,
+) -> Option<NamedGroup> {
+    if let Some(groups) = client_groups {
+        // Server preference order from Config::kx_groups(). None means the client
+        // advertised supported_groups, but there is no overlap.
+        return server_groups.find(|sg| groups.iter().any(|g| g == sg));
+    }
+
+    // Fallback only when client did not advertise supported_groups:
+    // pick the first server-configured group.
+    server_groups.next()
 }
 
 fn handshake_create_certificate(body: &mut Buf, engine: &mut Engine) -> Result<(), Error> {
@@ -1347,26 +1437,6 @@ fn handshake_serialize_certificate_request(
     Ok(())
 }
 
-fn select_named_group(
-    client_groups: Option<&NamedGroupVec>,
-    server_groups: &[NamedGroup],
-) -> Option<NamedGroup> {
-    if let Some(groups) = client_groups {
-        // Server preference order from Config::kx_groups()
-        for sg in server_groups {
-            if groups.iter().any(|g| g == sg) {
-                return Some(*sg);
-            }
-        }
-        // Client advertised supported_groups, but there is no overlap.
-        return None;
-    }
-
-    // Fallback only when client did not advertise supported_groups:
-    // pick the first server-configured group.
-    server_groups.first().copied()
-}
-
 fn select_ske_signature_algorithm(
     client_algs: Option<&SignatureAndHashAlgorithmVec>,
     our_sig: SignatureAlgorithm,
@@ -1419,6 +1489,31 @@ fn select_certificate_request_sig_algs(
     out
 }
 
+/// Resolve the PSK for the identity the client sent, recording whether it was known.
+///
+/// On failure we derive a random dummy of fixed length so the handshake proceeds
+/// identically to a valid-identity flow (no timing oracle) and the Finished MAC
+/// is guaranteed to mismatch — not merely likely to.
+fn resolve_psk(server: &mut Server, identity_range: Range<usize>) -> Result<Vec<u8>, Error> {
+    let identity = &server.defragment_buffer[identity_range];
+    trace!("PSK identity ({} bytes)", identity.len());
+
+    let resolved = server
+        .engine
+        .config()
+        .psk_resolver()
+        .ok_or(Error::PskError(crate::PskError::NoPskResolverConfigured))?
+        .resolve(identity);
+
+    server.psk_valid = Some(resolved.is_some());
+
+    if let Some(psk) = resolved {
+        return Ok(psk);
+    }
+    let dummy: [u8; DUMMY_PSK_LEN] = server.engine.rng.random()?;
+    Ok(dummy.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1440,9 +1535,25 @@ mod tests {
         ]);
         let provider = [NamedGroup::X25519, NamedGroup::Secp256r1];
 
-        let selected = select_named_group(Some(&client), &provider);
+        let selected = select_named_group(Some(&client), provider.into_iter());
 
         assert_eq!(selected, Some(NamedGroup::X25519));
+    }
+
+    #[test]
+    #[cfg(feature = "rust-crypto")]
+    fn rust_crypto_keeps_dtls12_group_preference_with_pqc() {
+        use crate::crypto::rust_crypto;
+
+        let config = Config::builder()
+            .with_crypto_provider(rust_crypto::default_provider())
+            .build()
+            .expect("RustCrypto configuration");
+        let client_groups = named_group_vec(&[NamedGroup::X25519, NamedGroup::Secp384r1]);
+        let selected = negotiate_named_group(&config, Some(&client_groups))
+            .expect("negotiate a DTLS 1.2 key exchange group");
+
+        assert_eq!(selected, NamedGroup::X25519);
     }
 
     #[test]
@@ -1450,7 +1561,7 @@ mod tests {
         let client = named_group_vec(&[NamedGroup::X25519, NamedGroup::Secp256r1]);
         let provider = [NamedGroup::Secp256r1];
 
-        let selected = select_named_group(Some(&client), &provider);
+        let selected = select_named_group(Some(&client), provider.into_iter());
 
         assert_eq!(selected, Some(NamedGroup::Secp256r1));
     }
@@ -1459,7 +1570,7 @@ mod tests {
     fn select_named_group_falls_back_to_provider_when_client_missing() {
         let provider = [NamedGroup::Secp384r1];
 
-        let selected = select_named_group(None, &provider);
+        let selected = select_named_group(None, provider.into_iter());
 
         assert_eq!(selected, Some(NamedGroup::Secp384r1));
     }
@@ -1469,7 +1580,7 @@ mod tests {
         let client = named_group_vec(&[NamedGroup::X25519]);
         let provider = [NamedGroup::Secp256r1];
 
-        let selected = select_named_group(Some(&client), &provider);
+        let selected = select_named_group(Some(&client), provider.into_iter());
 
         assert_eq!(selected, None);
     }

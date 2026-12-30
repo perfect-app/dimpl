@@ -256,7 +256,13 @@ impl Client {
             return Output::Timeout(self.last_now);
         }
         if let Some(event) = self.local_events.pop_front() {
-            return event.into_output(buf, &self.server_certificates);
+            match event.into_output(buf, &self.server_certificates) {
+                Ok(output) => return output,
+                Err((event, needed)) => {
+                    self.local_events.push_front(event);
+                    return Output::BufferTooSmall { needed };
+                }
+            }
         }
         self.engine.poll_output(buf, self.last_now)
     }
@@ -265,7 +271,7 @@ impl Client {
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
         if self.random.is_none() {
-            self.random = Some(self.engine.random());
+            self.random = Some(self.engine.random()?);
         }
         self.engine.handle_timeout(now)?;
         match self.make_progress() {
@@ -424,8 +430,11 @@ impl State {
         // Generate key exchange for the first supported group (or HRR-selected group)
         let group = if let Some(hrr_group) = client.hrr_selected_group {
             hrr_group
+        } else if let Some(exchange) = &client.active_key_exchange {
+            // A cookie-only retry repeats the original share.
+            exchange.group()
         } else {
-            // Use the first supported group from config (filtered)
+            // Use the initial client preference from the configured groups.
             client
                 .engine
                 .config()
@@ -520,6 +529,13 @@ impl State {
         let Body::ServerHello(ref server_hello) = handshake.body else {
             unreachable!()
         };
+
+        let has_srtp = server_hello
+            .extensions
+            .iter()
+            .flatten()
+            .any(|ext| ext.extension_type == ExtensionType::UseSrtp);
+        client.engine.config().validate_use_srtp(has_srtp)?;
 
         // Check for HelloRetryRequest (magic random)
         if server_hello.is_hello_retry_request() {
@@ -705,7 +721,12 @@ impl State {
             unreachable!()
         };
 
-        if let Some(profile) = ee.srtp_profiles().and_then(|profiles| profiles.first()) {
+        let profiles = ee.srtp_profiles();
+        let config = client.engine.config();
+        config.validate_use_srtp(profiles.is_some())?;
+        let selected = profiles.and_then(|profiles| profiles.first());
+        if let Some(profile) = selected {
+            config.validate_srtp_profile((*profile).into())?;
             client.negotiated_srtp_profile = Some((*profile).into());
         }
 
@@ -1231,7 +1252,7 @@ fn handshake_create_client_hello(
 
     // 2. supported_groups extension
     let sg_start = ext_buf.len();
-    let groups: ArrayVec<NamedGroup, 4> = engine.config().kx_groups().map(|g| g.name()).collect();
+    let groups: ArrayVec<NamedGroup, 5> = engine.config().kx_groups().map(|g| g.name()).collect();
     let sg = SupportedGroupsExtension { groups };
     sg.serialize(&mut ext_buf);
     let sg_end = ext_buf.len();
@@ -1266,14 +1287,17 @@ fn handshake_create_client_hello(
     });
 
     // 5. use_srtp extension
-    let srtp_start = ext_buf.len();
-    let use_srtp = UseSrtpExtension::default();
-    use_srtp.serialize(&mut ext_buf);
-    let srtp_end = ext_buf.len();
-    extensions.push(Extension {
-        extension_type: ExtensionType::UseSrtp,
-        extension_data_range: srtp_start..srtp_end,
-    });
+    let srtp_profiles = engine.config().effective_srtp_profiles();
+    if !srtp_profiles.is_empty() {
+        let srtp_start = ext_buf.len();
+        let use_srtp = UseSrtpExtension::new(srtp_profiles.iter().copied(), []);
+        use_srtp.serialize(&mut ext_buf);
+        let srtp_end = ext_buf.len();
+        extensions.push(Extension {
+            extension_type: ExtensionType::UseSrtp,
+            extension_data_range: srtp_start..srtp_end,
+        });
+    }
 
     // 6. cookie extension (echo from HRR if present)
     if let Some(cookie_range) = cookie_range {
@@ -1486,26 +1510,33 @@ pub(crate) fn verify_scheme_curve(scheme: SignatureScheme, cert_der: &[u8]) -> R
 // =========================================================================
 
 impl LocalEvent {
-    pub fn into_output<'a>(self, buf: &'a mut [u8], peer_certs: &[Buf]) -> Output<'a> {
+    pub fn into_output<'a>(
+        self,
+        buf: &'a mut [u8],
+        peer_certs: &[Buf],
+    ) -> Result<Output<'a>, (Self, usize)> {
         match self {
             LocalEvent::PeerCert => {
                 let l = peer_certs[0].len();
-                assert!(
-                    l <= buf.len(),
-                    "Output buffer too small for peer certificate"
-                );
+                if l > buf.len() {
+                    return Err((self, l));
+                }
                 buf[..l].copy_from_slice(&peer_certs[0]);
-                Output::PeerCert(&buf[..l])
+                Ok(Output::PeerCert(&buf[..l]))
             }
-            LocalEvent::Connected => Output::Connected,
+            LocalEvent::Connected => Ok(Output::Connected),
             LocalEvent::KeyingMaterial(m, profile) => {
-                Output::KeyingMaterial(KeyingMaterial::new(&m), profile)
+                Ok(Output::KeyingMaterial(KeyingMaterial::new(&m), profile))
             }
         }
     }
 }
 
-#[cfg(all(test, feature = "rcgen"))]
+#[cfg(all(
+    test,
+    feature = "rcgen",
+    any(feature = "aws-lc-rs", feature = "rust-crypto")
+))]
 mod tests {
     use std::sync::Arc;
 
@@ -1554,6 +1585,40 @@ mod tests {
         packet.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
         packet.extend_from_slice(body);
         packet
+    }
+
+    #[test]
+    fn server_cannot_select_an_unoffered_srtp_profile() {
+        let profile = SrtpProfile::AEAD_AES_128_GCM;
+        let expected = SecurityError::ServerSelectedDisallowedSrtpProfile(profile);
+        assert_srtp_rejected(&[SrtpProfile::AES128_CM_SHA1_80], expected);
+        assert_srtp_rejected(&[], SecurityError::UnexpectedUseSrtpExtension);
+    }
+
+    fn assert_srtp_rejected(offered: &[SrtpProfile], expected: SecurityError) {
+        let config = Config::builder()
+            .srtp_profiles(offered)
+            .build()
+            .expect("client config");
+        let cert = generate_self_signed_certificate().expect("client certificate");
+        let engine = Engine::new(Arc::new(config), cert);
+        let mut client = Client::new_with_engine(engine, Instant::now());
+        client
+            .engine
+            .parse_packet(&epoch0_handshake_packet(
+                MessageType::EncryptedExtensions,
+                0,
+                &[0, 9, 0, 14, 0, 5, 0, 2, 0, 7, 0],
+            ))
+            .expect("queue EncryptedExtensions selecting AES-128-GCM");
+
+        let err = State::AwaitEncryptedExtensions
+            .await_encrypted_extensions(&mut client)
+            .expect_err("server must select an offered SRTP profile");
+        assert!(matches!(
+            err,
+            InternalError::Fatal(Error::SecurityError(actual)) if actual == expected
+        ));
     }
 
     #[test]
