@@ -173,6 +173,28 @@ impl CryptoContext {
         Ok(())
     }
 
+    /// Compute the ECDHE_PSK pre-master secret per RFC 5489 §2 from the ECDH shared secret
+    /// and the PSK.
+    /// `compute_shared_secret` leaves the ECDH shared secret in `pre_master_secret`; this
+    /// replaces it with the combined value.
+    ///
+    /// Format: `uint16(Z) || Z || uint16(N) || PSK(N)`, where Z is the ECDH shared secret.
+    pub fn compute_ecdhe_psk_pre_master_secret(&mut self) -> Result<(), CryptoError> {
+        let psk = self.psk.as_ref().ok_or(CryptoError::PskNotSet)?;
+        let z = self
+            .pre_master_secret
+            .take()
+            .ok_or(CryptoError::PreMasterSecretNotAvailable)?;
+        // Not taken from the buffer pool: the secret is dropped after deriving the master secret.
+        let mut pms = Buf::new();
+        pms.extend_from_slice(&(z.len() as u16).to_be_bytes());
+        pms.extend_from_slice(&z);
+        pms.extend_from_slice(&(psk.len() as u16).to_be_bytes());
+        pms.extend_from_slice(psk);
+        self.pre_master_secret = Some(pms);
+        Ok(())
+    }
+
     /// Initialize ECDHE key exchange (server role) and return our ephemeral public key
     pub fn init_ecdh_server(
         &mut self,
@@ -184,7 +206,7 @@ impl CryptoContext {
         let kx_group = self
             .provider()
             .supported_kx_groups()
-            .find(|g| g.name() == named_group)
+            .find(|g| g.name().is_supported() && g.name() == named_group)
             .ok_or(CryptoError::UnsupportedEcdheNamedGroup(named_group))?;
 
         self.key_exchange = Some(kx_group.start_exchange(kx_buf, rng_seed)?);
@@ -204,7 +226,7 @@ impl CryptoContext {
         let kx_group = self
             .provider()
             .supported_kx_groups()
-            .find(|g| g.name() == group)
+            .find(|g| g.name().is_supported() && g.name() == group)
             .ok_or(CryptoError::UnsupportedEcdheNamedGroup(group))?;
 
         // Create a new ECDH key exchange
@@ -612,7 +634,7 @@ impl CryptoContext {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto")))]
 mod tests {
     use super::*;
     use crate::Config;

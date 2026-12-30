@@ -8,7 +8,6 @@ use dimpl::{Config, Dtls};
 use crate::common::*;
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_client_retransmits_on_timeout() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -55,7 +54,6 @@ fn dtls13_client_retransmits_on_timeout() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_handshake_completes_after_packet_loss() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -125,7 +123,6 @@ fn dtls13_handshake_completes_after_packet_loss() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_handshake_completes_with_early_packet_loss() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -215,7 +212,6 @@ fn dtls13_handshake_completes_with_early_packet_loss() {
 /// Uses a deterministic drop pattern: drop packets only in specific rounds,
 /// ensuring retransmissions in later rounds get through.
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_handles_bidirectional_packet_loss() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -308,7 +304,6 @@ fn dtls13_handles_bidirectional_packet_loss() {
 
 /// Test random packet loss pattern (chaos test)
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_survives_random_packet_loss_pattern() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -392,7 +387,6 @@ fn dtls13_survives_random_packet_loss_pattern() {
 /// Test selective retransmit: verify that only unACKed records are retransmitted.
 /// This test carefully controls packet delivery to verify the actual retransmit behavior.
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_selective_retransmit_only_missing_records() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -617,7 +611,6 @@ fn dtls13_selective_retransmit_only_missing_records() {
 /// Start a handshake but never deliver packets to the server.
 /// Record each timeout value and verify they increase monotonically.
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_retransmit_exponential_backoff() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -705,7 +698,6 @@ fn dtls13_retransmit_exponential_backoff() {
 /// Test that when the server's ACK is lost, the client falls back to its
 /// retransmission timer and the handshake still completes.
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_ack_loss_falls_back_to_timer() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -788,7 +780,6 @@ fn dtls13_ack_loss_falls_back_to_timer() {
 /// The default DTLS 1.3 config triggers HRR (via cookie). Drop packets during
 /// the HRR exchange and verify the handshake still completes via retransmission.
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_retransmit_during_hrr_flow() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -873,7 +864,6 @@ fn dtls13_retransmit_during_hrr_flow() {
 /// Configure a 5-second handshake timeout, never deliver any packets,
 /// and verify the client eventually returns a timeout error.
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_handshake_timeout_aborts() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -950,4 +940,85 @@ fn dtls13_handshake_timeout_aborts() {
         "SUCCESS: Handshake aborted after {:?} with timeout error",
         elapsed
     );
+}
+
+#[test]
+fn dtls13_recovers_from_losing_any_server_flight_datagram() {
+    let _ = env_logger::try_init();
+
+    let mut lost = 0;
+    loop {
+        let flight_len = handshake_losing_server_datagram(lost);
+        assert!(
+            flight_len >= 3,
+            "Server flight should span several datagrams"
+        );
+        lost += 1;
+        if lost == flight_len {
+            break;
+        }
+    }
+}
+
+/// Complete a handshake that loses one datagram of the server's flight once.
+///
+/// Returns the number of datagrams in the flight.
+fn handshake_losing_server_datagram(lost: usize) -> usize {
+    use dimpl::certificate::generate_self_signed_certificate;
+
+    let client_cert = generate_self_signed_certificate().expect("gen client cert");
+    let server_cert = generate_self_signed_certificate().expect("gen server cert");
+
+    let config = dtls13_config_with_mtu(300);
+    let mut now = Instant::now();
+    let deadline = now + Duration::from_secs(5);
+
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    client.set_active(true);
+    let mut server = Dtls::new_13(config, server_cert, now);
+    server.set_active(false);
+
+    let mut client_out = DrainedOutputs::default();
+    let mut server_out = DrainedOutputs::default();
+    let mut flight_len = None;
+
+    while !(client_out.connected && server_out.connected) {
+        assert!(
+            now < deadline,
+            "Handshake should recover from losing datagram {lost} of {flight_len:?}"
+        );
+
+        client.handle_timeout(now).expect("client timeout");
+        collect_handshake_outputs(&mut client, &mut client_out);
+        for packet in client_out.packets.drain(..) {
+            server
+                .handle_packet(&packet)
+                .expect("server receives packet");
+            collect_handshake_outputs(&mut server, &mut server_out);
+        }
+
+        server.handle_timeout(now).expect("server timeout");
+        collect_handshake_outputs(&mut server, &mut server_out);
+        // The HelloRetryRequest before the flight is a single datagram.
+        if flight_len.is_none() && server_out.packets.len() > 1 {
+            flight_len = Some(server_out.packets.len());
+            server_out.packets.remove(lost);
+        }
+        for packet in server_out.packets.drain(..) {
+            client
+                .handle_packet(&packet)
+                .expect("client receives packet");
+            collect_handshake_outputs(&mut client, &mut client_out);
+        }
+
+        now += Duration::from_millis(10);
+    }
+
+    flight_len.expect("server flight")
+}
+
+fn collect_handshake_outputs(endpoint: &mut Dtls, out: &mut DrainedOutputs) {
+    let next = drain_outputs(endpoint);
+    out.connected |= next.connected;
+    out.packets.extend(next.packets);
 }

@@ -6,6 +6,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 
 use super::super::{ActiveKeyExchange, SupportedKxGroup};
+use super::x25519_mlkem768::X25519MlKem768;
 use crate::CryptoError;
 use crate::buffer::Buf;
 use crate::types::NamedGroup;
@@ -220,13 +221,18 @@ impl SupportedKxGroup for P384 {
 }
 
 /// Static instances of supported key exchange groups.
+static KX_GROUP_X25519_MLKEM768: X25519MlKem768 = X25519MlKem768;
 static KX_GROUP_X25519: X25519Kx = X25519Kx;
 static KX_GROUP_P256: P256 = P256;
 static KX_GROUP_P384: P384 = P384;
 
 /// All supported key exchange groups.
-pub(super) static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] =
-    &[&KX_GROUP_X25519, &KX_GROUP_P256, &KX_GROUP_P384];
+pub(super) static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    &KX_GROUP_X25519_MLKEM768,
+    &KX_GROUP_X25519,
+    &KX_GROUP_P256,
+    &KX_GROUP_P384,
+];
 
 #[cfg(test)]
 mod tests {

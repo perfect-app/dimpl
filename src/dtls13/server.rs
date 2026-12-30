@@ -48,6 +48,7 @@ use crate::dtls13::message::ContentType;
 use crate::dtls13::message::Dtls13CipherSuite;
 use crate::dtls13::message::Extension;
 use crate::dtls13::message::ExtensionType;
+use crate::dtls13::message::HRR_RANDOM;
 use crate::dtls13::message::KeyShareEntry;
 use crate::dtls13::message::KeyShareHelloRetryRequest;
 use crate::dtls13::message::KeyShareServerHello;
@@ -65,12 +66,6 @@ use crate::dtls13::message::UseSrtpExtension;
 use crate::dtls13::message::parse_cookie_extension;
 use crate::timer::Timeout;
 use crate::{Config, DtlsCertificate, Error, InternalError, Output};
-
-/// Magic random value indicating HelloRetryRequest (RFC 8446 Section 4.1.3).
-const HRR_RANDOM: [u8; 32] = [
-    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
-    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
-];
 
 const MAX_RETAINED_CLIENT_HELLO: usize = 64;
 
@@ -131,7 +126,7 @@ pub struct Server {
     hello_retry: bool,
 
     /// Cookie secret for HMAC-based DoS protection.
-    cookie_secret: [u8; 32],
+    cookie_secret: Option<[u8; 32]>,
 
     /// Whether we need to respond with our own KeyUpdate.
     pending_key_update_response: bool,
@@ -182,7 +177,8 @@ impl Server {
     }
 
     pub fn new_with_engine(mut engine: Engine, now: Instant, auto_mode: bool) -> Server {
-        let cookie_secret = engine.random_arr();
+        // Preserve the seeded sequence while deferring provider draws until needed.
+        let cookie_secret = engine.seeded_random_arr();
         let extension_data = engine.pop_buffer();
         let defragment_buffer = engine.pop_buffer();
 
@@ -262,7 +258,7 @@ impl Server {
 
         // In auto-sense mode, buffer raw packets while still waiting for
         // the ClientHello so they can be replayed to Server12 on fallback.
-        if self.auto_mode && self.state == State::AwaitClientHello {
+        if self.auto_mode && !self.hello_retry && self.state == State::AwaitClientHello {
             // Cap buffered fragments to prevent unbounded growth from malicious traffic
             if self.retained_hello.len() >= MAX_RETAINED_CLIENT_HELLO {
                 return Err(Error::TooManyClientHelloFragments);
@@ -290,10 +286,12 @@ impl Server {
             }
         }
 
-        // Once past AwaitClientHello, DTLS 1.3 is committed — free the buffer.
-        if self.auto_mode && self.state != State::AwaitClientHello {
+        // Sending a retry also commits the server to DTLS 1.3, even though
+        // the state machine waits for another ClientHello.
+        let selected_dtls13 = self.hello_retry || self.state != State::AwaitClientHello;
+        if self.auto_mode && selected_dtls13 {
             self.retained_hello.clear();
-            self.auto_mode = false;
+            self.auto_mode = self.state == State::AwaitClientHello;
         }
 
         Ok(())
@@ -301,7 +299,13 @@ impl Server {
 
     pub fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Output<'a> {
         if let Some(event) = self.local_events.pop_front() {
-            return event.into_output(buf, &self.client_certificates);
+            match event.into_output(buf, &self.client_certificates) {
+                Ok(output) => return output,
+                Err((event, needed)) => {
+                    self.local_events.push_front(event);
+                    return Output::BufferTooSmall { needed };
+                }
+            }
         }
         self.engine.poll_output(buf, self.last_now)
     }
@@ -310,7 +314,7 @@ impl Server {
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
         if self.random.is_none() {
-            self.random = Some(self.engine.random());
+            self.random = Some(self.engine.random()?);
         }
         self.engine.handle_timeout(now)?;
         match self.make_progress() {
@@ -431,7 +435,7 @@ impl State {
         // arrives after HelloRetryRequest (no cookie → must discard).
         let transcript_len_before = server.engine.transcript.len();
 
-        let maybe = if server.auto_mode {
+        let maybe = if server.auto_mode && !server.hello_retry {
             server
                 .engine
                 .next_client_hello_for_auto_sense(&mut server.defragment_buffer)
@@ -511,7 +515,7 @@ impl State {
         }
 
         if !supported_versions_ok {
-            if server.auto_mode {
+            if server.auto_mode && !server.hello_retry {
                 return Err((Error::Dtls12Fallback).into());
             }
             return Err(Error::SecurityError(
@@ -534,155 +538,42 @@ impl State {
         let client_random = client_hello.random;
         server.client_session_id = Some(client_hello.legacy_session_id);
 
-        // Cookie-based DoS protection
-        let need_cookie = server.engine.config().use_server_cookie();
+        let group = select_key_exchange_group(server.engine.config(), client_groups, key_shares);
+        let matching_entry = group.and_then(|g| key_shares.iter().find(|entry| entry.group == g));
+        let retry_group = group.filter(|_| matching_entry.is_none());
 
-        // Pre-compute whether we also need a key_share group selection, so
-        // we can piggyback it on a cookie HRR (avoiding two sequential HRRs).
-        let our_groups: ArrayVec<NamedGroup, 4> = server
-            .engine
-            .config()
-            .kx_groups()
-            .map(|g| g.name())
-            .collect();
-        let has_matching_key_share = key_shares
-            .iter()
-            .any(|entry| our_groups.contains(&entry.group));
+        let offered_cookie = client_cookie_data.as_deref();
+        let retry_cookie = validate_or_request_cookie(server, &client_random, offered_cookie)?;
 
-        // Determine which group to request if key_share is missing
-        let hrr_group = if !has_matching_key_share {
-            our_groups
-                .iter()
-                .find(|g| client_groups.contains(g))
-                .copied()
-        } else {
-            None
-        };
-
-        if need_cookie {
-            let expected_cookie = compute_cookie(
-                &server.cookie_secret,
-                &client_random,
-                server.engine.config().crypto_provider().hmac_provider,
-            );
-
-            if let Some(ref cookie_bytes) = client_cookie_data {
-                // Validate the cookie
-                let is_valid: bool = cookie_bytes.as_slice().ct_eq(&expected_cookie).into();
-                if !is_valid {
-                    return Err(Error::SecurityError(
-                        crate::SecurityError::InvalidCookieInClientHello,
-                    )
-                    .into());
-                }
-                debug!("Cookie validated successfully");
-            } else {
-                // No cookie: send HelloRetryRequest with cookie
-                if server.hello_retry {
-                    // Stale retransmission of the pre-HRR ClientHello. Roll back the
-                    // transcript that next_handshake just appended and silently
-                    // discard. The HRR flight will be retransmitted by the normal
-                    // flight timeout mechanism if the client hasn't responded.
-                    debug!("Discarding stale ClientHello retransmission after HRR");
-                    server.engine.transcript.resize(transcript_len_before, 0);
-                    return Ok(Self::AwaitClientHello);
-                }
-
-                debug!("No cookie in ClientHello; sending HelloRetryRequest");
-
-                // Build HRR as a special ServerHello with magic random
-                server.engine.set_cipher_suite(selected_cipher_suite);
-                // Replace transcript BEFORE sending HRR so only CH1 is hashed
-                // per RFC 8446 Section 4.4.1.
-                let transcript_len = server.engine.transcript.len();
-                server
-                    .engine
-                    .replace_transcript_with_message_hash(transcript_len);
-                send_hello_retry_request(
-                    server,
-                    selected_cipher_suite,
-                    &expected_cookie,
-                    hrr_group, // also request key_share group if needed
-                )?;
-
-                server.engine.advance_peer_handshake_seq();
-                server.engine.reset_for_hello_retry();
-                server.hello_retry = true;
-
-                return Ok(Self::AwaitClientHello);
-            }
-        } else if let Some(ref cookie_bytes) = client_cookie_data {
-            // Validate if a cookie was provided even when not required
-            let expected_cookie = compute_cookie(
-                &server.cookie_secret,
-                &client_random,
-                server.engine.config().crypto_provider().hmac_provider,
-            );
-            let is_valid: bool = cookie_bytes.as_slice().ct_eq(&expected_cookie).into();
-            if !is_valid {
-                return Err((Error::SecurityError(
-                    crate::SecurityError::InvalidCookieInClientHello,
-                ))
+        if retry_cookie.is_some() && server.hello_retry {
+            // Discard a stale pre-HRR ClientHello and let the flight timer retransmit the HRR.
+            debug!("Discarding stale ClientHello retransmission after HRR");
+            server.engine.transcript.resize(transcript_len_before, 0);
+            return Ok(Self::AwaitClientHello);
+        }
+        if retry_cookie.is_some() || retry_group.is_some() {
+            if server.hello_retry {
+                return Err(Error::SecurityError(
+                    crate::SecurityError::CannotSendSecondHelloRetryRequest,
+                )
                 .into());
             }
+            send_hello_retry_request(
+                server,
+                selected_cipher_suite,
+                retry_cookie.as_ref(),
+                retry_group,
+            )?;
+            return Ok(Self::AwaitClientHello);
         }
 
-        // Select key exchange: find first client key_share with a group we support
-        let matching_entry = key_shares
-            .iter()
-            .find(|entry| our_groups.contains(&entry.group));
-
-        let (selected_group, peer_key_range) = if let Some(entry) = matching_entry {
-            (entry.group, entry.key_exchange_range.clone())
-        } else {
-            // No matching key_share, but check supported_groups for a common group
-            let common_group = our_groups
-                .iter()
-                .find(|g| client_groups.contains(g))
-                .copied();
-
-            return if let Some(group) = common_group {
-                // Need HRR for key exchange
-                if server.hello_retry {
-                    return Err(Error::SecurityError(
-                        crate::SecurityError::CannotSendSecondHelloRetryRequest,
-                    )
-                    .into());
-                }
-
-                debug!(
-                    "No matching key_share; sending HelloRetryRequest for group {:?}",
-                    group
-                );
-
-                server.engine.set_cipher_suite(selected_cipher_suite);
-                // Replace transcript BEFORE sending HRR so only CH1 is hashed
-                // per RFC 8446 Section 4.4.1.
-                let transcript_len = server.engine.transcript.len();
-                server
-                    .engine
-                    .replace_transcript_with_message_hash(transcript_len);
-                let cookie_for_hrr = compute_cookie(
-                    &server.cookie_secret,
-                    &client_random,
-                    server.engine.config().crypto_provider().hmac_provider,
-                );
-                send_hello_retry_request(
-                    server,
-                    selected_cipher_suite,
-                    &cookie_for_hrr,
-                    Some(group),
-                )?;
-
-                server.engine.advance_peer_handshake_seq();
-                server.engine.reset_for_hello_retry();
-                server.hello_retry = true;
-
-                Ok(Self::AwaitClientHello)
-            } else {
-                Err(Error::SecurityError(crate::SecurityError::NoCommonKeyExchangeGroup).into())
-            };
+        let Some(entry) = matching_entry else {
+            return Err(
+                Error::SecurityError(crate::SecurityError::NoCommonKeyExchangeGroup).into(),
+            );
         };
+        let selected_group = entry.group;
+        let peer_key_range = entry.key_exchange_range.clone();
 
         // Start ECDHE key exchange
         let kx_group = server
@@ -692,34 +583,42 @@ impl State {
                 crate::CryptoError::KeyExchangeGroupNotFound(selected_group),
             ))?;
 
-        let kx_buf = server.engine.pop_buffer();
-        let key_exchange = kx_group
-            .start_exchange(kx_buf, server.engine.rng.ephemeral_seed())
-            .map_err(Error::CryptoError)?;
-
-        // Store server's public key in extension_data
-        server.extension_data.clear();
-        let pub_key = key_exchange.pub_key();
-        let pub_key_start = server.extension_data.len();
-        server.extension_data.extend_from_slice(pub_key);
-        let pub_key_end = server.extension_data.len();
-
-        // Complete ECDHE with client's public key
         let peer_pub_key = &server.defragment_buffer[peer_key_range];
-        let mut shared_secret = server.engine.pop_buffer();
-        key_exchange
-            .complete(peer_pub_key, &mut shared_secret)
-            .map_err(Error::CryptoError)?;
+        let shared_secret = if selected_group == NamedGroup::X25519MLKEM768 {
+            let mut secret = server.engine.pop_buffer();
+            kx_group
+                .complete_exchange(peer_pub_key, &mut server.extension_data, &mut secret)
+                .map_err(Error::CryptoError)?;
+            secret
+        } else {
+            let kx_buf = server.engine.pop_buffer();
+            let key_exchange = kx_group
+                .start_exchange(kx_buf, server.engine.rng.ephemeral_seed())
+                .map_err(Error::CryptoError)?;
+
+            // Store server's public key in extension_data
+            server.extension_data.clear();
+            let pub_key = key_exchange.pub_key();
+            server.extension_data.extend_from_slice(pub_key);
+
+            // Complete ECDHE with client's public key
+            let mut secret = server.engine.pop_buffer();
+            key_exchange
+                .complete(peer_pub_key, &mut secret)
+                .map_err(Error::CryptoError)?;
+            secret
+        };
+        let pub_key_start = 0;
+        let pub_key_end = server.extension_data.len();
 
         server.shared_secret = Some(shared_secret);
 
-        // Select SRTP profile: first from client list that the server supports.
+        // Select SRTP profile: first from server list that the client supports.
         // Per RFC 5764 Section 4.1.1, the server MUST select a profile that
         // both sides support.
         if let Some(profiles) = client_srtp_profiles {
-            for profile_id in profiles {
-                let profile: SrtpProfile = (*profile_id).into();
-                if SrtpProfile::ALL.contains(&profile) {
+            for &profile in server.engine.config().effective_srtp_profiles() {
+                if profiles.iter().any(|id| profile == (*id).into()) {
                     server.negotiated_srtp_profile = Some(profile);
                     break;
                 }
@@ -1270,6 +1169,64 @@ impl State {
 // Helper Functions
 // =========================================================================
 
+fn select_key_exchange_group(
+    config: &Config,
+    client_groups: &[NamedGroup],
+    key_shares: &[KeyShareEntry],
+) -> Option<NamedGroup> {
+    let groups = || config.kx_groups().map(|group| group.name());
+    let hybrid = NamedGroup::X25519MLKEM768;
+    if client_groups.contains(&hybrid) && groups().any(|group| group == hybrid) {
+        return Some(hybrid);
+    }
+
+    // Prefer a usable classical share in client order before requesting another group.
+    for entry in key_shares {
+        let group = entry.group;
+        if group.is_supported() && groups().any(|ours| ours == group) {
+            return Some(group);
+        }
+    }
+    groups().find(|group| group.is_supported() && client_groups.contains(group))
+}
+
+/// Validate any supplied cookie, or return the cookie to send in a required retry.
+fn validate_or_request_cookie(
+    server: &mut Server,
+    random: &Random,
+    offered: Option<&[u8]>,
+) -> Result<Option<[u8; 32]>, Error> {
+    if offered.is_none() && !server.engine.config().use_server_cookie() {
+        return Ok(None);
+    }
+    let secret = server_cookie_secret(&mut server.cookie_secret, &mut server.engine)?;
+    let hmac = server.engine.config().crypto_provider().hmac_provider;
+    let expected = compute_cookie(&secret, random, hmac);
+    let Some(cookie) = offered else {
+        return Ok(Some(expected));
+    };
+    if !bool::from(cookie.ct_eq(&expected)) {
+        return Err(Error::SecurityError(
+            crate::SecurityError::InvalidCookieInClientHello,
+        ));
+    }
+    debug!("Cookie validated successfully");
+    Ok(None)
+}
+
+/// The server's cookie secret: drawn from the engine's random source the first time, then kept.
+fn server_cookie_secret(
+    slot: &mut Option<[u8; 32]>,
+    engine: &mut Engine,
+) -> Result<[u8; 32], Error> {
+    if let Some(secret) = *slot {
+        return Ok(secret);
+    }
+    let secret = engine.random_arr()?;
+    *slot = Some(secret);
+    Ok(secret)
+}
+
 /// Compute a cookie for DoS protection using HMAC-SHA256.
 ///
 /// The cookie is HMAC-SHA256(cookie_secret, client_random.bytes), truncated to 32 bytes.
@@ -1288,9 +1245,16 @@ fn compute_cookie(
 fn send_hello_retry_request(
     server: &mut Server,
     cipher_suite: Dtls13CipherSuite,
-    cookie: &[u8; 32],
+    cookie: Option<&[u8; 32]>,
     selected_group: Option<NamedGroup>,
 ) -> Result<(), Error> {
+    server.engine.set_cipher_suite(cipher_suite);
+    // Hash only the first ClientHello before appending HRR (RFC 8446 section 4.4.1).
+    let transcript_len = server.engine.transcript.len();
+    server
+        .engine
+        .replace_transcript_with_message_hash(transcript_len);
+
     let hrr_random = Random { bytes: HRR_RANDOM };
     let client_session_id = SessionId::empty();
 
@@ -1327,15 +1291,17 @@ fn send_hello_retry_request(
     }
 
     // 3. cookie extension
-    let cookie_start = ext_buf.len();
-    // Cookie extension format: cookie<1..2^16-1> (u16-length-prefixed)
-    ext_buf.extend_from_slice(&(cookie.len() as u16).to_be_bytes());
-    ext_buf.extend_from_slice(cookie);
-    let cookie_end = ext_buf.len();
-    extensions.push(Extension {
-        extension_type: ExtensionType::Cookie,
-        extension_data_range: cookie_start..cookie_end,
-    });
+    if let Some(cookie) = cookie {
+        let cookie_start = ext_buf.len();
+        // Cookie extension format: cookie<1..2^16-1> (u16-length-prefixed)
+        ext_buf.extend_from_slice(&(cookie.len() as u16).to_be_bytes());
+        ext_buf.extend_from_slice(cookie);
+        let cookie_end = ext_buf.len();
+        extensions.push(Extension {
+            extension_type: ExtensionType::Cookie,
+            extension_data_range: cookie_start..cookie_end,
+        });
+    }
 
     let server_hello = ServerHello::new(
         ProtocolVersion::DTLS1_2,
@@ -1353,6 +1319,9 @@ fn send_hello_retry_request(
             Ok(())
         })?;
 
+    server.engine.advance_peer_handshake_seq();
+    server.engine.reset_for_hello_retry();
+    server.hello_retry = true;
     Ok(())
 }
 
@@ -1422,10 +1391,7 @@ fn handshake_create_encrypted_extensions(
     // use_srtp extension if negotiated
     if let Some(profile) = negotiated_srtp {
         let srtp_start = ext_buf.len();
-        let profile_id: crate::dtls13::message::SrtpProfileId = profile.into();
-        let mut profiles = ArrayVec::new();
-        profiles.push(profile_id);
-        let use_srtp = UseSrtpExtension::new(profiles, ArrayVec::new());
+        let use_srtp = UseSrtpExtension::new([profile], []);
         use_srtp.serialize(&mut ext_buf);
         let srtp_end = ext_buf.len();
         extensions.push(Extension {
@@ -1490,7 +1456,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(feature = "rcgen")]
+    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
     fn auto_retains_hello_when_assembly_is_incomplete() {
         // The coverage check sees both bytes, but defragmentation stops at the
         // different message type, leaving both fragments queued for later.
@@ -1503,7 +1469,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "rcgen")]
+    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
     fn auto_retains_hello_when_fragment_capacity_is_exceeded() {
         let fragments: Vec<_> = (0..51)
             .map(|offset| (MessageType::ClientHello, offset, 1))
@@ -1512,7 +1478,7 @@ mod tests {
         assert_auto_retains_unconsumed_hello(packet, true);
     }
 
-    #[cfg(feature = "rcgen")]
+    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
     fn client_hello_fragments(length: u32, fragments: &[(MessageType, u32, u32)]) -> Vec<u8> {
         let mut packet = Vec::new();
         // Each record holds at most eight parsed handshake fragments.
@@ -1536,7 +1502,7 @@ mod tests {
         packet
     }
 
-    #[cfg(feature = "rcgen")]
+    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
     fn assert_auto_retains_unconsumed_hello(packet: Vec<u8>, capacity_error: bool) {
         use crate::certificate::generate_self_signed_certificate;
         use crate::error::TransientError;

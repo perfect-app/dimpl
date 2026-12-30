@@ -6,12 +6,117 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::{Dtls, Error, Output};
+use dimpl::{Dtls, Error, Output, SrtpProfile};
 
 use crate::common::*;
+use crate::shared::{Constructor, SRTP_PROFILE_CASES, handshake_with_srtp};
+
+const SRTP_MODES: [(&str, Constructor, Constructor); 5] = [
+    ("auto to 1.2", Dtls::new_auto, Dtls::new_12),
+    ("auto to 1.3", Dtls::new_auto, Dtls::new_13),
+    ("1.2 to auto", Dtls::new_12, Dtls::new_auto),
+    ("1.3 to auto", Dtls::new_13, Dtls::new_auto),
+    ("auto", Dtls::new_auto, Dtls::new_auto),
+];
 
 #[test]
-#[cfg(feature = "rcgen")]
+fn auto_configured_srtp_server_order_and_allowlist() {
+    for (name, client_new, server_new) in SRTP_MODES {
+        for cookie in [false, true] {
+            for (client_profiles, server_profiles, expected) in SRTP_PROFILE_CASES {
+                let (client, server) = handshake_with_srtp(
+                    client_new,
+                    server_new,
+                    Some(&client_profiles),
+                    Some(&server_profiles),
+                    cookie,
+                );
+                let (client_key, client_profile) =
+                    client.keying_material.expect("client SRTP keys");
+                let (server_key, server_profile) =
+                    server.keying_material.expect("server SRTP keys");
+                assert_eq!(client_profile, expected, "{name}, cookie={cookie}");
+                assert_eq!(server_profile, client_profile, "{name}");
+                assert_eq!(client_key, server_key, "{name}");
+                assert_eq!(
+                    client_key.len(),
+                    client_profile.keying_material_len(),
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_configured_srtp_client_order_and_default_server_behavior() {
+    use SrtpProfile::{AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_SHA1_80};
+
+    for client_profiles in [
+        [AES128_CM_SHA1_80, AEAD_AES_128_GCM, AEAD_AES_256_GCM],
+        [AES128_CM_SHA1_80, AEAD_AES_256_GCM, AEAD_AES_128_GCM],
+        [AEAD_AES_128_GCM, AES128_CM_SHA1_80, AEAD_AES_256_GCM],
+        [AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_SHA1_80],
+        [AEAD_AES_256_GCM, AES128_CM_SHA1_80, AEAD_AES_128_GCM],
+        [AEAD_AES_256_GCM, AEAD_AES_128_GCM, AES128_CM_SHA1_80],
+    ] {
+        let (client, _) = handshake_with_srtp(
+            Dtls::new_auto,
+            Dtls::new_13,
+            Some(&client_profiles),
+            None,
+            true,
+        );
+        assert_eq!(
+            client.keying_material.expect("client SRTP keys").1,
+            AEAD_AES_256_GCM,
+        );
+    }
+
+    for (name, client_new, server_new) in SRTP_MODES {
+        let (client, _) = handshake_with_srtp(
+            client_new,
+            server_new,
+            Some(&[AEAD_AES_128_GCM, AES128_CM_SHA1_80]),
+            None,
+            true,
+        );
+        assert_eq!(
+            client.keying_material.expect("client SRTP keys").1,
+            AEAD_AES_128_GCM,
+            "{name}: unoffered profile 8 must not be selected",
+        );
+    }
+}
+
+#[test]
+fn auto_disjoint_srtp_profiles_complete_without_srtp_keys() {
+    for (name, client_new, server_new) in SRTP_MODES {
+        let (client, server) = handshake_with_srtp(
+            client_new,
+            server_new,
+            Some(&[SrtpProfile::AES128_CM_SHA1_80]),
+            Some(&[SrtpProfile::AEAD_AES_256_GCM]),
+            true,
+        );
+        assert!(client.keying_material.is_none(), "{name}");
+        assert!(server.keying_material.is_none(), "{name}");
+    }
+}
+
+#[test]
+fn empty_srtp_profiles_complete_without_srtp_keys() {
+    let disabled = Some(&[][..]);
+    for (name, client_new, server_new) in SRTP_MODES {
+        for (offer, accept) in [(disabled, None), (None, disabled)] {
+            let (client, server) = handshake_with_srtp(client_new, server_new, offer, accept, true);
+            assert!(client.keying_material.is_none(), "{name}");
+            assert!(server.keying_material.is_none(), "{name}");
+        }
+    }
+}
+
+#[test]
 fn auto_client_to_dtls13_server() {
     //! An auto-sensing client should complete a full handshake against an
     //! explicit DTLS 1.3 server.
@@ -69,7 +174,6 @@ fn auto_client_to_dtls13_server() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn auto_client_to_dtls13_server_keying_material() {
     //! Verify that an auto-client and DTLS 1.3 server derive identical
     //! SRTP keying material.
@@ -135,7 +239,6 @@ fn auto_client_to_dtls13_server_keying_material() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn auto_client_to_auto_server() {
     //! Both sides use auto-sense. They should negotiate DTLS 1.3 (the
     //! hybrid CH includes supported_versions with DTLS 1.3 first).
@@ -194,7 +297,6 @@ fn auto_client_to_auto_server() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn auto_client_to_dtls12_server() {
     //! An auto-sensing client against an explicit DTLS 1.2 server.
     //! The server sends HelloVerifyRequest, triggering the 1.2 fork.
@@ -253,7 +355,6 @@ fn auto_client_to_dtls12_server() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn auto_client_to_dtls12_server_keying_material() {
     //! Verify that an auto-client and DTLS 1.2 server derive identical
     //! SRTP keying material after HVR-based version negotiation.
@@ -320,7 +421,6 @@ fn auto_client_to_dtls12_server_keying_material() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn auto_client_to_dtls13_server_application_data() {
     //! After handshake, auto-client and DTLS 1.3 server can exchange
     //! application data in both directions.
@@ -403,7 +503,6 @@ fn auto_client_to_dtls13_server_application_data() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn auto_client_to_dtls12_server_no_cookie() {
     //! An auto-sensing client against a DTLS 1.2 server that skips
     //! HelloVerifyRequest (use_server_cookie = false). The server sends
@@ -464,7 +563,6 @@ fn auto_client_to_dtls12_server_no_cookie() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn auto_client_to_dtls13_server_no_cookie() {
     //! An auto-sensing client against a DTLS 1.3 server that skips
     //! HelloRetryRequest cookie exchange (use_server_cookie = false).
@@ -525,7 +623,6 @@ fn auto_client_to_dtls13_server_no_cookie() {
 /// Auto-sense client defers the hybrid ClientHello when the poll buffer
 /// is too small, and emits it on the next poll with a large enough buffer.
 #[test]
-#[cfg(feature = "rcgen")]
 fn auto_client_poll_output_undersized_buffer() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -564,7 +661,6 @@ fn auto_client_poll_output_undersized_buffer() {
 /// Auto-sense client returns an error when the server response cannot be
 /// identified as any known DTLS version.
 #[test]
-#[cfg(feature = "rcgen")]
 fn auto_client_rejects_unknown_version_response() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -598,7 +694,6 @@ fn auto_client_rejects_unknown_version_response() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn auto_client_protocol_version_after_negotiating_dtls13() {
     //! After completing a handshake against a DTLS 1.3 server, the
     //! auto-sense client should report `Some(ProtocolVersion::DTLS1_3)`.
@@ -656,7 +751,6 @@ fn auto_client_protocol_version_after_negotiating_dtls13() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn auto_client_protocol_version_after_negotiating_dtls12() {
     //! After completing a handshake against a DTLS 1.2 server, the
     //! auto-sense client should report `Some(ProtocolVersion::DTLS1_2)`.

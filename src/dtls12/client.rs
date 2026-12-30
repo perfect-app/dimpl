@@ -25,11 +25,11 @@ use crate::dtls12::Server;
 use crate::dtls12::context::AuthMode;
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::{Body, CipherSuiteVec, ClientHello, ClientKeyExchange};
-use crate::dtls12::message::{ClientPskKeys, ServerKeyExchangeParams};
-use crate::dtls12::message::{CompressionMethod, ContentType, Cookie};
+use crate::dtls12::message::{ClientEcdhePskKeys, ClientPskKeys, ServerKeyExchangeParams};
+use crate::dtls12::message::{CompressionMethod, ContentType, Cookie, CurveType};
 use crate::dtls12::message::{DigitallySigned, Dtls12CipherSuite};
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
-use crate::dtls12::message::{Random, SessionId, SignatureAndHashAlgorithm};
+use crate::dtls12::message::{NamedGroup, Random, SessionId, SignatureAndHashAlgorithm};
 use crate::timer::HandshakeTimers;
 use crate::{Config, DtlsCertificate, Error, InternalError, KeyingMaterial, Output};
 
@@ -213,7 +213,13 @@ impl Client {
             return Output::Timeout(self.last_now);
         }
         if let Some(event) = self.local_events.pop_front() {
-            return event.into_output(buf, &self.server_certificates);
+            match event.into_output(buf, &self.server_certificates) {
+                Ok(output) => return output,
+                Err((event, needed)) => {
+                    self.local_events.push_front(event);
+                    return Output::BufferTooSmall { needed };
+                }
+            }
         }
         self.engine.poll_output(buf, self.last_now)
     }
@@ -222,7 +228,7 @@ impl Client {
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
         if self.random.is_none() {
-            self.random = Some(Random::new_with_time(now, &mut self.engine.rng));
+            self.random = Some(Random::new_with_time(now, &mut self.engine.rng)?);
         }
         self.engine.handle_timeout(now)?;
         match self.make_progress() {
@@ -370,7 +376,7 @@ impl State {
             .engine
             .create_handshake(MessageType::ClientHello, |body, engine| {
                 if let Some(hybrid) = &mut client.hybrid {
-                    hybrid.set_legacy_cookie(cookie);
+                    hybrid.set_legacy_cookie(cookie, engine.config());
                     hybrid.serialize(body);
                     return Ok(());
                 }
@@ -524,10 +530,12 @@ impl State {
         let extended_master_secret = extensions
             .iter()
             .any(|ext| ext.extension_type == ExtensionType::ExtendedMasterSecret);
-        if let Some(profile) = server_hello
-            .srtp_profiles()
-            .and_then(|profiles| profiles.first())
-        {
+        let profiles = server_hello.srtp_profiles();
+        let config = client.engine.config();
+        config.validate_use_srtp(profiles.is_some())?;
+        let selected = profiles.and_then(|profiles| profiles.first());
+        if let Some(profile) = selected {
+            config.validate_srtp_profile((*profile).into())?;
             client.negotiated_srtp_profile = Some((*profile).into());
         }
 
@@ -605,10 +613,10 @@ impl State {
             crate::InvalidStateError::NoCipherSuiteSelected,
         ))?;
 
-        if cipher_suite.is_psk() {
-            self.await_server_key_exchange_psk(client)
-        } else {
-            self.await_server_key_exchange_ecdhe(client)
+        match cipher_suite.as_key_exchange_algorithm() {
+            KeyExchangeAlgorithm::PSK => self.await_server_key_exchange_psk(client),
+            KeyExchangeAlgorithm::ECDHE_PSK => self.await_server_key_exchange_ecdhe_psk(client),
+            _ => self.await_server_key_exchange_ecdhe(client),
         }
     }
 
@@ -648,7 +656,7 @@ impl State {
                     ecdh.named_group,
                     ecdh.public_key_range.clone(),
                 ),
-                ServerKeyExchangeParams::Psk(_) => {
+                ServerKeyExchangeParams::Psk(_) | ServerKeyExchangeParams::EcdhePsk(_) => {
                     return Err(Error::UnexpectedMessage(
                         crate::UnexpectedMessageError::PskServerKeyExchangeInEcdhePath,
                     )
@@ -665,12 +673,22 @@ impl State {
             )
         };
 
+        // Only named curves are currently supported
+        if curve_type != CurveType::NamedCurve {
+            return Err(Error::SecurityError(
+                crate::SecurityError::UnsupportedKeyExchangeAlgorithm,
+            )
+            .into());
+        }
+
         // unwrap: is ok because we verify the order of the flight
         let client_random = client.random.unwrap();
         let server_random = client.server_random.unwrap();
 
         // Drop maybe to release the buffer borrow
         drop(maybe);
+
+        check_group_offered(client, named_group)?;
 
         // Now we can access the buffer to get the actual bytes
         let signature_bytes = &client.defragment_buffer[signature_range];
@@ -787,6 +805,70 @@ impl State {
         let hint = &client.defragment_buffer[hint_range];
         trace!("PSK identity hint ({} bytes)", hint.len());
         // Hint is informational only; we don't use it for PSK lookup currently
+
+        // PSK has no CertificateRequest
+        Ok(Self::AwaitServerHelloDone)
+    }
+
+    fn await_server_key_exchange_ecdhe_psk(
+        self,
+        client: &mut Client,
+    ) -> Result<Self, InternalError> {
+        let maybe = client.engine.next_handshake(
+            MessageType::ServerKeyExchange,
+            &mut client.defragment_buffer,
+        )?;
+
+        let Some(handshake) = maybe else {
+            return Ok(self);
+        };
+
+        let Body::ServerKeyExchange(ske) = &handshake.body else {
+            unreachable!()
+        };
+
+        // ECDHE_PSK ServerKeyExchange carries an identity hint and the server's ECDH
+        // parameters. They are unsigned, the PSK is mixed into the pre-master secret
+        // so a peer without it cannot produce a valid Finished.
+        let (hint_range, curve_type, named_group, public_key_range) = match &ske.params {
+            ServerKeyExchangeParams::EcdhePsk(p) => (
+                p.hint.hint_range.clone(),
+                p.ecdh.curve_type,
+                p.ecdh.named_group,
+                p.ecdh.public_key_range.clone(),
+            ),
+            _ => {
+                return Err(Error::UnexpectedMessage(
+                    crate::UnexpectedMessageError::ServerKeyExchangeNotEcdhePsk,
+                )
+                .into());
+            }
+        };
+
+        drop(handshake);
+
+        // Only named curves are currently supported
+        if curve_type != CurveType::NamedCurve {
+            return Err(Error::SecurityError(
+                crate::SecurityError::UnsupportedKeyExchangeAlgorithm,
+            )
+            .into());
+        }
+
+        check_group_offered(client, named_group)?;
+
+        trace!("ECDHE_PSK identity hint ({} bytes)", hint_range.len());
+        // Hint is informational only; we don't use it for PSK lookup currently
+
+        let public_key = &client.defragment_buffer[public_key_range];
+        let kx_buf = client.engine.pop_buffer();
+        let shared_secret = client.engine.pop_buffer();
+        let rng_seed = client.engine.rng.ephemeral_seed();
+        client
+            .engine
+            .crypto_context_mut()
+            .process_ecdh_params(named_group, public_key, kx_buf, shared_secret, rng_seed)
+            .map_err(Error::CryptoError)?;
 
         // PSK has no CertificateRequest
         Ok(Self::AwaitServerHelloDone)
@@ -1280,6 +1362,22 @@ fn handshake_create_client_hello(
     Ok(())
 }
 
+/// Check that the server-chosen group is one the client was configured to offer.
+fn check_group_offered(client: &Client, group: NamedGroup) -> Result<(), Error> {
+    if client
+        .engine
+        .config()
+        .kx_groups()
+        .any(|g| g.name() == group)
+    {
+        Ok(())
+    } else {
+        Err(Error::CryptoError(
+            crate::CryptoError::UnsupportedEcdheNamedGroup(group),
+        ))
+    }
+}
+
 fn handshake_create_certificate(body: &mut Buf, engine: &mut Engine) -> Result<(), Error> {
     let crypto = engine.crypto_context();
     crypto.serialize_client_certificate(body);
@@ -1321,28 +1419,24 @@ fn handshake_create_client_key_exchange(body: &mut Buf, engine: &mut Engine) -> 
             ClientKeyExchange::serialize_from_bytes(public_key, body);
         }
         KeyExchangeAlgorithm::PSK => {
-            let identity = engine
-                .config()
-                .psk_identity()
-                .ok_or(Error::PskError(crate::PskError::NoPskIdentityConfigured))?
-                .to_vec();
-
-            // Resolve the PSK via the configured resolver
-            let psk = engine
-                .config()
-                .psk_resolver()
-                .ok_or(Error::PskError(crate::PskError::NoPskResolverConfigured))?
-                .resolve(&identity)
-                .ok_or(Error::PskError(crate::PskError::ResolverReturnedNoKey))?;
-
-            // Set the PSK and compute pre-master secret
-            let crypto = engine.crypto_context_mut();
-            crypto.set_psk(psk);
-            crypto
+            let identity = resolve_psk(engine)?;
+            engine
+                .crypto_context_mut()
                 .compute_psk_pre_master_secret()
                 .map_err(Error::CryptoError)?;
-
             ClientPskKeys::serialize_from_bytes(&identity, body);
+        }
+        KeyExchangeAlgorithm::ECDHE_PSK => {
+            let identity = resolve_psk(engine)?;
+            let crypto = engine.crypto_context_mut();
+            // The ServerKeyExchange already gave us the ECDH shared secret
+            crypto
+                .compute_ecdhe_psk_pre_master_secret()
+                .map_err(Error::CryptoError)?;
+            let public_key = crypto
+                .maybe_init_key_exchange()
+                .map_err(Error::CryptoError)?;
+            ClientEcdhePskKeys::serialize_from_bytes(&identity, public_key, body);
         }
         _ => {
             return Err(Error::SecurityError(
@@ -1352,6 +1446,25 @@ fn handshake_create_client_key_exchange(body: &mut Buf, engine: &mut Engine) -> 
     }
 
     Ok(())
+}
+
+/// Set the PSK for the configured identity on the crypto context and return the identity.
+fn resolve_psk(engine: &mut Engine) -> Result<Vec<u8>, Error> {
+    let identity = engine
+        .config()
+        .psk_identity()
+        .ok_or(Error::PskError(crate::PskError::NoPskIdentityConfigured))?
+        .to_vec();
+
+    let psk = engine
+        .config()
+        .psk_resolver()
+        .ok_or(Error::PskError(crate::PskError::NoPskResolverConfigured))?
+        .resolve(&identity)
+        .ok_or(Error::PskError(crate::PskError::ResolverReturnedNoKey))?;
+
+    engine.crypto_context_mut().set_psk(psk);
+    Ok(identity)
 }
 
 fn handshake_create_certificate_verify(body: &mut Buf, engine: &mut Engine) -> Result<(), Error> {
@@ -1397,26 +1510,29 @@ fn handshake_create_certificate_verify(body: &mut Buf, engine: &mut Engine) -> R
 }
 
 impl LocalEvent {
-    pub fn into_output<'a>(self, buf: &'a mut [u8], peer_certs: &[Buf]) -> Output<'a> {
+    pub fn into_output<'a>(
+        self,
+        buf: &'a mut [u8],
+        peer_certs: &[Buf],
+    ) -> Result<Output<'a>, (Self, usize)> {
         match self {
             LocalEvent::PeerCert => {
                 let l = peer_certs[0].len();
-                assert!(
-                    l <= buf.len(),
-                    "Output buffer too small for peer certificate"
-                );
+                if l > buf.len() {
+                    return Err((self, l));
+                }
                 buf[..l].copy_from_slice(&peer_certs[0]);
-                Output::PeerCert(&buf[..l])
+                Ok(Output::PeerCert(&buf[..l]))
             }
-            LocalEvent::Connected => Output::Connected,
+            LocalEvent::Connected => Ok(Output::Connected),
             LocalEvent::KeyingMaterial(m, profile) => {
-                Output::KeyingMaterial(KeyingMaterial::new(&m), profile)
+                Ok(Output::KeyingMaterial(KeyingMaterial::new(&m), profile))
             }
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto")))]
 mod tests {
     use std::sync::Arc;
 
@@ -1442,6 +1558,62 @@ mod tests {
         packet.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
         packet.extend_from_slice(body);
         packet
+    }
+
+    #[cfg(feature = "rcgen")]
+    #[test]
+    fn server_cannot_select_an_unoffered_srtp_profile() {
+        let profile = SrtpProfile::AEAD_AES_128_GCM;
+        let expected = crate::SecurityError::ServerSelectedDisallowedSrtpProfile(profile);
+        assert_srtp_rejected(&[SrtpProfile::AES128_CM_SHA1_80], expected);
+        assert_srtp_rejected(&[], crate::SecurityError::UnexpectedUseSrtpExtension);
+    }
+
+    #[cfg(feature = "rcgen")]
+    fn assert_srtp_rejected(offered: &[SrtpProfile], expected: crate::SecurityError) {
+        let config = Arc::new(
+            Config::builder()
+                .srtp_profiles(offered)
+                .build()
+                .expect("client config"),
+        );
+        let cert =
+            crate::certificate::generate_self_signed_certificate().expect("client certificate");
+        let private_key = config
+            .crypto_provider()
+            .key_provider
+            .load_private_key(&cert.private_key)
+            .expect("client private key");
+        let engine = Engine::new(
+            config,
+            AuthMode::Certificate {
+                certificate: cert.certificate,
+                private_key,
+            },
+        );
+        let mut client = Client::new_with_engine(engine, Instant::now());
+        let mut body = vec![0xfe, 0xfd];
+        body.extend_from_slice(&[0; 32]);
+        body.push(0); // session_id
+        body.extend_from_slice(
+            &Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256
+                .as_u16()
+                .to_be_bytes(),
+        );
+        body.push(0); // compression
+        body.extend_from_slice(&[0, 13, 0, 23, 0, 0, 0, 14, 0, 5, 0, 2, 0, 7, 0]);
+        client
+            .engine
+            .parse_packet(&epoch0_handshake_packet(MessageType::ServerHello, 0, &body))
+            .expect("queue ServerHello selecting AES-128-GCM");
+
+        let err = State::AwaitServerHello
+            .await_server_hello(&mut client)
+            .expect_err("server must select an offered SRTP profile");
+        assert!(matches!(
+            err,
+            InternalError::Fatal(Error::SecurityError(actual)) if actual == expected
+        ));
     }
 
     #[test]

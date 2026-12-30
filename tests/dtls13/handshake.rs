@@ -6,9 +6,82 @@ use std::time::{Duration, Instant};
 use dimpl::{CertificateError, Config, Dtls, DtlsCertificate, Error, SrtpProfile};
 
 use crate::common::*;
+use crate::shared::{SRTP_PROFILE_CASES, handshake_with_srtp};
 
 #[test]
-#[cfg(feature = "rcgen")]
+fn dtls13_configured_srtp_order_and_allowlist() {
+    for cookie in [false, true] {
+        for (client_profiles, server_profiles, expected) in SRTP_PROFILE_CASES {
+            let (client, server) = handshake_with_srtp(
+                Dtls::new_13,
+                Dtls::new_13,
+                Some(&client_profiles),
+                Some(&server_profiles),
+                cookie,
+            );
+            let (client_key, client_profile) = client.keying_material.expect("client SRTP keys");
+            let (server_key, server_profile) = server.keying_material.expect("server SRTP keys");
+            assert_eq!(client_profile, expected, "cookie={cookie}");
+            assert_eq!(server_profile, client_profile);
+            assert_eq!(client_key, server_key);
+            assert_eq!(client_key.len(), client_profile.keying_material_len());
+        }
+    }
+}
+
+#[test]
+fn dtls13_configured_srtp_client_order_and_default_server_behavior() {
+    use SrtpProfile::{AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_SHA1_80};
+
+    for client_profiles in [
+        [AES128_CM_SHA1_80, AEAD_AES_128_GCM, AEAD_AES_256_GCM],
+        [AES128_CM_SHA1_80, AEAD_AES_256_GCM, AEAD_AES_128_GCM],
+        [AEAD_AES_128_GCM, AES128_CM_SHA1_80, AEAD_AES_256_GCM],
+        [AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_SHA1_80],
+        [AEAD_AES_256_GCM, AES128_CM_SHA1_80, AEAD_AES_128_GCM],
+        [AEAD_AES_256_GCM, AEAD_AES_128_GCM, AES128_CM_SHA1_80],
+    ] {
+        let (client, _) = handshake_with_srtp(
+            Dtls::new_13,
+            Dtls::new_13,
+            Some(&client_profiles),
+            None,
+            true,
+        );
+        assert_eq!(
+            client.keying_material.expect("client SRTP keys").1,
+            AEAD_AES_256_GCM,
+        );
+    }
+
+    let (client, _) = handshake_with_srtp(
+        Dtls::new_13,
+        Dtls::new_13,
+        Some(&[AEAD_AES_128_GCM, AES128_CM_SHA1_80]),
+        None,
+        true,
+    );
+    assert_eq!(
+        client.keying_material.expect("client SRTP keys").1,
+        AEAD_AES_128_GCM,
+        "unoffered profile 8 must not be selected",
+    );
+}
+
+#[test]
+fn dtls13_disjoint_srtp_profiles_complete_without_srtp_keys() {
+    let (client, server) = handshake_with_srtp(
+        Dtls::new_13,
+        Dtls::new_13,
+        Some(&[SrtpProfile::AES128_CM_SHA1_80]),
+        Some(&[SrtpProfile::AEAD_AES_256_GCM]),
+        true,
+    );
+    assert!(client.keying_material.is_none());
+    assert!(server.keying_material.is_none());
+}
+
+#[test]
 fn dtls13_empty_client_certificate_is_rejected_when_required() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -62,7 +135,6 @@ fn dtls13_empty_client_certificate_is_rejected_when_required() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_client_certificate_not_required() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -81,8 +153,312 @@ fn dtls13_client_certificate_not_required() {
     complete_dtls13_handshake(&mut client, &mut server, now);
 }
 
+#[cfg(all(feature = "rcgen", feature = "aws-lc-rs"))]
+mod pqc {
+    use std::collections::VecDeque;
+
+    use dimpl::certificate::generate_self_signed_certificate;
+    #[cfg(feature = "rust-crypto")]
+    use dimpl::crypto::rust_crypto;
+    use dimpl::crypto::{CryptoProvider, aws_lc_rs};
+    use dimpl::{Config, NamedGroup, ProtocolVersion};
+
+    use super::*;
+
+    #[test]
+    fn pqc_transition_and_fragmentation() {
+        let classical = [
+            NamedGroup::X25519,
+            NamedGroup::Secp256r1,
+            NamedGroup::Secp384r1,
+        ];
+        for mtu in [200, 1150] {
+            for cookie in [false, true] {
+                for auto in [false, true] {
+                    // A default client/server must interoperate with PQC-only peers.
+                    check_pair(
+                        None,
+                        Some(NamedGroup::X25519MLKEM768),
+                        mtu,
+                        cookie,
+                        auto,
+                        false,
+                    );
+                    if !auto {
+                        check_pair(
+                            Some(NamedGroup::X25519MLKEM768),
+                            None,
+                            mtu,
+                            cookie,
+                            false,
+                            false,
+                        );
+                    }
+                    for group in classical {
+                        // Mixed-capability peers must retain all classical exchanges.
+                        check_pair(None, Some(group), mtu, cookie, auto, false);
+                        check_pair(Some(group), None, mtu, cookie, auto, false);
+                    }
+                }
+                check_pair(None, None, mtu, cookie, true, true);
+            }
+        }
+    }
+
+    #[test]
+    fn auto_client_negotiates_hybrid_after_a_small_client_hello() {
+        check_hybrid_retry(Dtls::new_auto, Dtls::new_13);
+    }
+
+    #[test]
+    fn auto_server_requests_hybrid_from_a_classical_first_client() {
+        check_hybrid_retry(Dtls::new_13, Dtls::new_auto);
+    }
+
+    fn check_hybrid_retry(
+        new_client: fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls,
+        new_server: fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls,
+    ) {
+        for cookie in [false, true] {
+            let aws = aws_lc_rs::default_provider();
+            check_hybrid_retry_pair(new_client, new_server, &aws, &aws, cookie);
+            #[cfg(feature = "rust-crypto")]
+            {
+                let rust = rust_crypto::default_provider();
+                check_hybrid_retry_pair(new_client, new_server, &rust, &rust, cookie);
+                check_hybrid_retry_pair(new_client, new_server, &rust, &aws, cookie);
+                check_hybrid_retry_pair(new_client, new_server, &aws, &rust, cookie);
+            }
+        }
+    }
+
+    fn check_hybrid_retry_pair(
+        new_client: fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls,
+        new_server: fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls,
+        client_provider: &CryptoProvider,
+        server_provider: &CryptoProvider,
+        cookie: bool,
+    ) {
+        let now = Instant::now();
+        let cert = || generate_self_signed_certificate().expect("certificate");
+        let make_config = |provider: &CryptoProvider| {
+            Arc::new(
+                Config::builder()
+                    .with_crypto_provider(provider.clone())
+                    .kx_groups(&[NamedGroup::X25519, NamedGroup::X25519MLKEM768])
+                    .use_server_cookie(cookie)
+                    .build()
+                    .expect("hybrid config"),
+            )
+        };
+        let mut client = new_client(make_config(client_provider), cert(), now);
+        let mut server = new_server(make_config(server_provider), cert(), now);
+        client.set_active(true);
+        server.handle_timeout(now).expect("start server");
+        assert!(drain_outputs(&mut server).packets.is_empty());
+        client.handle_timeout(now).expect("send first ClientHello");
+        let initial = drain_outputs(&mut client).packets;
+        let [hello] = initial.as_slice() else {
+            panic!("expected one initial ClientHello datagram");
+        };
+        assert_eq!(hello.first(), Some(&22));
+        assert_eq!(hello.get(13), Some(&1));
+        assert_eq!(hello.get(19..22), Some(&[0, 0, 0][..]));
+        assert_eq!(hello.get(14..17), hello.get(22..25));
+        // key_share extension with a single X25519 entry and a 32-byte key.
+        let x25519_share = [0, 51, 0, 38, 0, 36, 0, 29, 0, 32];
+        assert!(
+            hello
+                .windows(x25519_share.len())
+                .any(|bytes| bytes == x25519_share)
+        );
+        assert!(hello.len() <= 1150);
+
+        deliver_packets(&initial, &mut server);
+        let retry = drain_outputs(&mut server).packets;
+        let [hrr] = retry.as_slice() else {
+            panic!("expected one HelloRetryRequest datagram");
+        };
+        // key_share extension containing only the selected hybrid group.
+        assert!(
+            hrr.windows(6)
+                .any(|bytes| bytes == [0, 51, 0, 2, 0x11, 0xec])
+        );
+        deliver_packets(&retry, &mut client);
+        assert_eq!(client.protocol_version(), Some(ProtocolVersion::DTLS1_3));
+
+        let hybrid_hello = drain_outputs(&mut client).packets;
+        assert!(hybrid_hello.len() > 1, "hybrid retry should fragment");
+        assert!(hybrid_hello.iter().all(|packet| packet.len() <= 1150));
+        deliver_packets(&hybrid_hello, &mut server);
+        let now = complete_dtls13_handshake(&mut client, &mut server, now);
+        client.handle_timeout(now).expect("client time");
+        client
+            .send_application_data(b"hybrid")
+            .expect("application data");
+        deliver_packets(&drain_outputs(&mut client).packets, &mut server);
+        assert_eq!(drain_outputs(&mut server).app_data, [b"hybrid"]);
+    }
+
+    #[test]
+    fn pqc_fragmented_server_flight_retransmits() {
+        let now = Instant::now();
+        let config = config(Some(NamedGroup::X25519MLKEM768), 200, false);
+        let cert = || generate_self_signed_certificate().expect("certificate");
+        let mut client = Dtls::new_13(Arc::clone(&config), cert(), now);
+        client.set_active(true);
+        let mut server = Dtls::new_13(config, cert(), now);
+        server.handle_timeout(now).expect("server timeout");
+        assert!(drain_outputs(&mut server).packets.is_empty());
+        client.handle_timeout(now).expect("client timeout");
+        let mut server_packets = Vec::new();
+        for packet in drain_outputs(&mut client).packets {
+            server.handle_packet(&packet).expect("ClientHello fragment");
+            server_packets.extend(drain_outputs(&mut server).packets);
+        }
+        server
+            .handle_timeout(now)
+            .expect("arm server retransmission");
+        server_packets.extend(drain_outputs(&mut server).packets);
+        client
+            .handle_timeout(now)
+            .expect("arm client retransmission");
+        assert!(drain_outputs(&mut client).packets.is_empty());
+        assert!(server_packets.len() > 1, "fragmented server flight");
+        // Lose the first ServerHello fragment and reorder the remainder.
+        for packet in server_packets.into_iter().skip(1).rev() {
+            client
+                .handle_packet(&packet)
+                .expect("server flight fragment");
+            assert!(!drain_outputs(&mut client).connected);
+        }
+        complete_dtls13_handshake(&mut client, &mut server, now + Duration::from_secs(2));
+    }
+
+    fn config(group: Option<NamedGroup>, mtu: usize, cookie: bool) -> Arc<Config> {
+        let mut builder = Config::builder()
+            .with_crypto_provider(aws_lc_rs::default_provider())
+            .mtu(mtu)
+            .max_queue_tx(50)
+            .max_queue_rx(50)
+            .use_server_cookie(cookie);
+        if let Some(group) = group {
+            builder = builder.kx_groups(&[group]);
+            if group == NamedGroup::X25519MLKEM768 {
+                builder = builder.dtls12_cipher_suites(&[]);
+            }
+        }
+        Arc::new(builder.build().expect("config"))
+    }
+
+    fn check_pair(
+        client_group: Option<NamedGroup>,
+        server_group: Option<NamedGroup>,
+        mtu: usize,
+        cookie: bool,
+        auto: bool,
+        server12: bool,
+    ) {
+        let now = Instant::now();
+        let cert = || generate_self_signed_certificate().expect("certificate");
+        let client_config = config(client_group, mtu, cookie);
+        let server_config = config(server_group, mtu, cookie);
+        let mut client = if auto {
+            Dtls::new_auto(client_config, cert(), now)
+        } else {
+            Dtls::new_13(client_config, cert(), now)
+        };
+        client.set_active(true);
+        let mut server = if server12 {
+            Dtls::new_12(server_config, cert(), now)
+        } else {
+            Dtls::new_13(server_config, cert(), now)
+        };
+
+        let mut connected = [false; 2];
+        let mut keying_material = [None, None];
+        let mut packets = VecDeque::new();
+        for (index, endpoint) in [&mut client, &mut server].into_iter().enumerate() {
+            endpoint.handle_timeout(now).expect("timeout");
+            let out = drain_outputs(endpoint);
+            for packet in out.packets {
+                packets.push_back((1 - index, packet));
+            }
+        }
+        let mut initial_fragments = 0;
+        let mut sent_retry_hello = false;
+        for _ in 0..1000 {
+            let Some((index, packet)) = packets.pop_front() else {
+                break;
+            };
+            let is_client_hello =
+                index == 1 && packet.first() == Some(&22) && packet.get(13) == Some(&1);
+            let initial_client_hello = is_client_hello && packet.get(17..19) == Some(&[0, 0]);
+            initial_fragments += usize::from(initial_client_hello);
+            sent_retry_hello |= is_client_hello && !initial_client_hello;
+            let legacy_probe = auto && initial_client_hello;
+            assert!(legacy_probe || packet.len() <= mtu, "packet exceeds MTU");
+            let endpoint = if index == 0 { &mut client } else { &mut server };
+            endpoint.handle_packet(&packet).unwrap_or_else(|error| {
+                panic!(
+                    "{client_group:?}/{server_group:?}, mtu={mtu}, cookie={cookie}, \
+                     auto={auto}, server12={server12}, endpoint={index}, \
+                     packet={:?}: {error}",
+                    &packet[..packet.len().min(25)]
+                )
+            });
+            let out = drain_outputs(endpoint);
+            connected[index] |= out.connected;
+            if out.keying_material.is_some() {
+                keying_material[index] = out.keying_material;
+            }
+            for packet in out.packets {
+                packets.push_back((1 - index, packet));
+            }
+        }
+        assert_eq!(
+            connected,
+            [true, true],
+            "groups {client_group:?}/{server_group:?}, mtu={mtu}, cookie={cookie}, \
+             auto={auto}, server12={server12}"
+        );
+        // A hybrid-only server can complete only after receiving the hybrid share.
+        if client_group.is_none() && server_group == Some(NamedGroup::X25519MLKEM768) && !cookie {
+            if auto {
+                assert_eq!(initial_fragments, 1, "compact auto probe");
+                assert!(sent_retry_hello, "auto sends the hybrid share after HRR");
+            } else {
+                assert!(initial_fragments > 1, "direct hybrid ClientHello fragments");
+                assert!(!sent_retry_hello, "direct hybrid offer needs no retry");
+            }
+        }
+        assert!(keying_material[0].is_some());
+        assert_eq!(keying_material[0], keying_material[1]);
+        let version = if server12 {
+            ProtocolVersion::DTLS1_2
+        } else {
+            ProtocolVersion::DTLS1_3
+        };
+        assert_eq!(client.protocol_version(), Some(version));
+        assert_eq!(server.protocol_version(), Some(version));
+        for index in 0..2 {
+            let (sender, receiver) = if index == 0 {
+                (&mut client, &mut server)
+            } else {
+                (&mut server, &mut client)
+            };
+            sender
+                .send_application_data(b"pqc transition")
+                .expect("send");
+            for packet in drain_outputs(sender).packets {
+                receiver.handle_packet(&packet).expect("application packet");
+                assert_eq!(drain_outputs(receiver).app_data, [b"pqc transition"]);
+            }
+        }
+    }
+}
+
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_basic_handshake() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -134,7 +510,6 @@ fn dtls13_basic_handshake() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_handshake_with_keying_material() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -202,7 +577,6 @@ fn dtls13_handshake_with_keying_material() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_peer_certificate_exchange() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -275,7 +649,6 @@ fn dtls13_peer_certificate_exchange() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_srtp_keying_material_correct_size() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -338,7 +711,6 @@ fn dtls13_srtp_keying_material_correct_size() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_hello_retry_request_flow() {
     use dimpl::certificate::generate_self_signed_certificate;
 
@@ -406,7 +778,7 @@ fn dtls13_hello_retry_request_flow() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
+#[cfg(feature = "aws-lc-rs")]
 fn dtls13_handshake_aes_256_gcm() {
     use dimpl::Config;
     use dimpl::certificate::generate_self_signed_certificate;
@@ -488,7 +860,7 @@ fn dtls13_handshake_aes_256_gcm() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
+#[cfg(feature = "aws-lc-rs")]
 fn dtls13_handshake_chacha20_poly1305() {
     use dimpl::Config;
     use dimpl::certificate::generate_self_signed_certificate;
@@ -571,7 +943,7 @@ fn dtls13_handshake_chacha20_poly1305() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
+#[cfg(feature = "aws-lc-rs")]
 fn dtls13_handshake_secp256r1_key_exchange() {
     use dimpl::Config;
     use dimpl::certificate::generate_self_signed_certificate;
@@ -660,7 +1032,6 @@ fn dtls13_handshake_secp256r1_key_exchange() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_handshake_x25519_key_exchange() {
     use dimpl::Config;
     use dimpl::certificate::generate_self_signed_certificate;
@@ -726,7 +1097,6 @@ fn dtls13_handshake_x25519_key_exchange() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_handshake_client_certificate_auth() {
     use dimpl::Config;
     use dimpl::certificate::generate_self_signed_certificate;
@@ -804,7 +1174,6 @@ fn dtls13_handshake_client_certificate_auth() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_handshake_timeout_expires() {
     use dimpl::Config;
     use dimpl::certificate::generate_self_signed_certificate;
@@ -858,7 +1227,7 @@ fn dtls13_handshake_timeout_expires() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
+#[cfg(feature = "aws-lc-rs")]
 fn dtls13_hrr_with_p256_then_x25519() {
     // Client offers P-256 key_share but server prefers X25519. Since the
     // client's key_share does not match the server's preferred group, the
@@ -990,7 +1359,7 @@ fn dtls13_hrr_with_p256_then_x25519() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
+#[cfg(feature = "aws-lc-rs")]
 fn dtls13_hrr_handshake_completes_after_packet_loss() {
     use dimpl::Config;
     use dimpl::certificate::generate_self_signed_certificate;
@@ -1154,7 +1523,6 @@ fn dtls13_hrr_handshake_completes_after_packet_loss() {
 }
 
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_handshake_no_client_auth() {
     use dimpl::Config;
     use dimpl::certificate::generate_self_signed_certificate;
@@ -1233,7 +1601,6 @@ fn dtls13_handshake_no_client_auth() {
 /// Verify the Finished flight is retransmitted on packet loss when client
 /// auth is NOT requested (regression test for flight_begin fix).
 #[test]
-#[cfg(feature = "rcgen")]
 fn dtls13_no_client_auth_retransmit_finished() {
     use dimpl::Config;
     use dimpl::certificate::generate_self_signed_certificate;
@@ -1307,11 +1674,12 @@ fn dtls13_no_client_auth_retransmit_finished() {
 }
 
 #[test]
-#[cfg(all(feature = "rcgen", feature = "rust-crypto"))]
+#[cfg(feature = "rust-crypto")]
 fn dtls13_handshake_chacha20_poly1305_rust_crypto() {
     use dimpl::Config;
     use dimpl::certificate::generate_self_signed_certificate;
     use dimpl::crypto::Dtls13CipherSuite;
+    #[cfg(feature = "rust-crypto")]
     use dimpl::crypto::rust_crypto;
 
     let _ = env_logger::try_init();
@@ -1390,11 +1758,12 @@ fn dtls13_handshake_chacha20_poly1305_rust_crypto() {
 }
 
 #[test]
-#[cfg(all(feature = "rcgen", feature = "rust-crypto"))]
+#[cfg(feature = "rust-crypto")]
 fn dtls13_handshake_x25519_rust_crypto() {
     use dimpl::Config;
     use dimpl::certificate::generate_self_signed_certificate;
     use dimpl::crypto::NamedGroup;
+    #[cfg(feature = "rust-crypto")]
     use dimpl::crypto::rust_crypto;
 
     let _ = env_logger::try_init();
